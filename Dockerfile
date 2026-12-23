@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM python:3.12-slim AS base
+FROM python:3.13-slim AS base
 COPY --from=ghcr.io/astral-sh/uv:0.11.21 /uv /bin/uv
 WORKDIR /srv
 ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 PATH=/srv/.venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
