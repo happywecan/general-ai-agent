@@ -1,30 +1,13 @@
 "use strict";
-const $ = id => document.getElementById(id);
 const LEVELS = { minimal: "思考：極低", low: "思考：低", medium: "思考：中", high: "思考：高" };
 const TOOLS = { run_python: ["執行 Python", "code"], generate_image: ["生成圖片", "image"], save_memory: ["更新記憶", "memory"],
   delete_memory: ["刪除記憶", "memory"], load_skill: ["載入技能", "book"], create_skill: ["建立技能", "book"], create_plugin: ["建立外掛", "plug"],
-  web_search: ["搜尋網路", "globe"], read_url: ["讀取網頁", "globe"], search_knowledge: ["搜尋知識庫", "db"] };
-const state = { cid: null, config: null, extensions: [], connectors: null, conversations: [], attachments: [],
-  streaming: null, seq: 0, sources: {}, stick: true, busy: false, snapshot: "", off: new Set(JSON.parse(localStorage.off || "[]")) };
-
-// ---------- helpers ----------
-// Everything goes through textContent. Only markdown uses innerHTML, after DOMPurify.
-function el(tag, props = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) if (v != null) k in node ? node[k] = v : node.setAttribute(k, v);
-  node.append(...children.flat().filter(c => c != null && c !== false));
-  return node;
-}
-function icon(name, cls) {
-  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"), u = document.createElementNS("http://www.w3.org/2000/svg", "use");
-  u.setAttribute("href", "#i-" + name);
-  if (cls) s.setAttribute("class", cls);
-  s.setAttribute("aria-hidden", "true");
-  s.append(u);
-  return s;
-}
-const btn = (text, onclick, cls = "") => el("button", { type: "button", className: "btn " + cls, textContent: text, onclick });
-const logo = (c, small) => el("span", { className: "logo" + (small ? " small" : "") }, c.icon ? el("img", { src: `icons/${c.icon}.svg`, alt: "" }) : c.name[0].toUpperCase());
+  web_search: ["搜尋網路", "globe"], read_url: ["讀取網頁", "globe"], search_knowledge: ["搜尋知識庫", "db"],
+  deep_research: ["深入研究", "search"], write_document: ["撰寫文件", "file"], read_document: ["讀取文件", "file"], edit_document: ["修改文件", "edit"],
+  create_schedule: ["建立排程", "clock"], list_schedules: ["查看排程", "clock"], stop_schedule: ["停用排程", "clock"] };
+const REPEAT = { once: "一次", daily: "每天", weekdays: "週一至週五", weekly: "每週", monthly: "每月" };
+const state = { cid: null, config: null, extensions: [], connectors: null, conversations: [], projects: [], project: null, research: false, last: null, attachments: [],
+  streaming: null, seq: 0, stick: true, busy: false, snapshot: "", off: new Set(JSON.parse(localStorage.off || "[]")) };
 
 async function api(path, method = "GET", body) {
   const form = body instanceof FormData;
@@ -40,36 +23,7 @@ const json = async (...a) => (await api(...a)).json();
 function notice(text) { $("status").textContent = text; $("settings-error").textContent = text; }
 const guard = fn => async (...a) => { try { notice(""); await fn(...a); } catch (e) { notice(e.message); } };
 
-function copyButton(getText) {
-  const b = el("button", { type: "button", className: "icon-btn", ariaLabel: "複製" }, icon("copy"));
-  b.onclick = guard(async () => { await navigator.clipboard.writeText(getText()); b.replaceChildren(icon("check")); setTimeout(() => b.replaceChildren(icon("copy")), 1200); });
-  return b;
-}
-// Remote images are dropped: their URL could carry chat content to another server.
-function markdown(text) {
-  const node = el("div", { className: "md" });
-  node.innerHTML = DOMPurify.sanitize(marked.parse(text), { FORBID_TAGS: ["img", "style", "form", "input", "video", "audio"], FORBID_ATTR: ["style", "id", "class"] });
-  node.querySelectorAll("a").forEach(a => { a.target = "_blank"; a.rel = "noopener noreferrer"; });
-  node.querySelectorAll("pre").forEach(p => { const box = el("div", { className: "codebox" }); p.replaceWith(box); box.append(p, copyButton(() => p.textContent)); });
-  cite(node);
-  return node;
-}
-// Turns [W1] / [K12] into links, only for sources a tool really returned.
-function cite(node) {
-  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT), texts = [];
-  while (walker.nextNode()) if (!walker.currentNode.parentElement.closest("code, a")) texts.push(walker.currentNode);
-  for (const t of texts) {
-    const parts = t.data.split(/\[((?:[WK]\d+)(?:\s*,\s*[WK]\d+)*)\]/);
-    if (parts.length < 3) continue;
-    t.replaceWith(...parts.flatMap((p, i) => i % 2 ? p.split(/\s*,\s*/).map(r => state.sources[r] ? sourceLink(state.sources[r], "cite") : "") : [p]));
-  }
-}
-function sourceLink(s, cls) {
-  const label = s.title + (s.page ? ` 第 ${s.page} 頁` : "");
-  if (/^https:\/\//.test(s.url || "")) return el("a", { className: cls || "", href: s.url, target: "_blank", rel: "noopener noreferrer", title: label, textContent: label });
-  return el("button", { type: "button", className: cls || "", title: label, textContent: label, onclick: () => { $("source-title").textContent = label; $("source-text").textContent = s.text || ""; $("source").showModal(); } });
-}
-const remember = b => { for (const s of b.sources || []) state.sources[s.ref] = s; };
+const clearSources = () => { for (const k in sources) delete sources[k]; };
 
 // ---------- messages ----------
 const fileUrl = name => `/api/conversations/${state.cid}/files/${encodeURIComponent(name)}`;
@@ -77,6 +31,7 @@ function fileView(name) {
   // The query defeats the browser cache when a later run overwrites the same file name.
   if (/\.(png|jpe?g|gif|webp)$/i.test(name))
     return el("a", { href: fileUrl(name), target: "_blank" }, el("img", { className: "media", src: `${fileUrl(name)}?t=${Date.now()}`, alt: name, onload: () => scroll() }));
+  if (CANVAS.test(name)) return el("button", { type: "button", className: "file", onclick: guard(() => openCanvas(name)) }, icon("file"), name);
   return el("a", { className: "file", href: fileUrl(name), download: name }, icon("file"), name);
 }
 function step(lead, label, body, cls = "") {
@@ -86,9 +41,10 @@ const pre = value => el("pre", { textContent: typeof value === "string" ? value 
 function toolView(b) {
   remember(b);
   const [name, glyph] = b.connector ? [`${b.connector.name} · ${b.connector.title}`] : TOOLS[b.name] || ["外掛 · " + b.name.replace(/^plugin_/, ""), "plug"];
-  const body = [], { code, ...rest } = b.args || {};
+  const body = [], { code, content, ...rest } = b.args || {};
   if (code) body.push(pre(code));
   if (Object.keys(rest).length) body.push(pre(rest));
+  if (b.progress) body.push(el("div", { className: "dim", textContent: b.progress }));
   if (b.sources?.length) {
     if (b.result.summary) body.push(markdown(b.result.summary));
     body.push(el("div", { className: "sources" }, b.sources.map(s => sourceLink(s))));
@@ -98,7 +54,7 @@ function toolView(b) {
     if ("stdout" in r) body.push(pre([r.stdout, r.stderr && "[stderr]\n" + r.stderr, r.timed_out && "[逾時]"].filter(Boolean).join("\n") || "（沒有輸出）"));
     else body.push(pre(typeof r.content === "string" ? r.content : r));
   }
-  const suffix = b.running ? "…" : b.declined ? "（已拒絕）" : b.ok ? "" : "（失敗）";
+  const suffix = b.running ? (b.progress ? "：" + b.progress : "…") : b.declined ? "（已拒絕）" : b.ok ? "" : "（失敗）";
   const cls = b.running ? "running" : b.ok || b.declined ? "" : "failed";
   return el("div", {}, step(b.connector ? logo(b.connector, true) : icon(glyph), name + suffix, body, cls),
     (b.files || []).map(fileView), b.extension_id ? extensionCard(b.extension_id) : null);
@@ -121,7 +77,26 @@ function blockView(b) {
 }
 function userView(m) {
   const text = m.blocks[0]?.text;
-  return el("div", { className: "msg user" }, (m.files || []).map(fileView), text ? el("div", { className: "bubble", textContent: text }) : null);
+  const node = el("div", { className: "msg user" });
+  const tool = (label, glyph, fn) => el("button", { type: "button", className: "icon-btn", ariaLabel: label, title: label, onclick: fn }, icon(glyph));
+  const show = () => node.replaceChildren(...[...(m.files || []).map(fileView), text ? el("div", { className: "bubble", textContent: text }) : null,
+    el("div", { className: "tools" }, text ? copyButton(() => text) : null, m.id ? tool("編輯", "edit", edit) : null)].filter(Boolean));
+  const edit = () => {
+    if (state.busy) return notice("請先等回覆完成或按停止");
+    const input = el("textarea", { value: text || "", ariaLabel: "編輯訊息" });
+    const save = guard(() => send({ text: input.value.trim(), files: m.files || [], replace: m.id, node }));
+    input.onkeydown = e => { if (e.key === "Escape") show(); };
+    node.replaceChildren(el("div", { className: "editing" }, input, el("div", { className: "actions" }, el("span", { className: "dim grow", textContent: "送出後，這之後的訊息會被新的回覆取代" }), btn("取消", show), btn("送出", save, "solid"))));
+    input.style.height = Math.min(input.scrollHeight + 4, 400) + "px"; input.focus();
+  };
+  show();
+  if (m.id) state.last = { id: m.id, text: text || "", files: m.files || [], node };
+  return node;
+}
+// Only the newest answer shows these (see .regen in the stylesheet).
+function turnTools(turn) {
+  const again = el("button", { type: "button", className: "icon-btn regen", ariaLabel: "重新產生", title: "用目前選擇的模型重新產生", onclick: guard(() => state.busy || !state.last ? null : send({ ...state.last, replace: state.last.id })) }, icon("redo"));
+  turn.append(el("div", { className: "tools" }, copyButton(() => [...turn.querySelectorAll(":scope > .md")].map(n => n.innerText).join("\n\n")), again));
 }
 function scroll(force) {
   if (force) state.stick = true;
@@ -140,10 +115,11 @@ function approvalView(a) {
     finally { card.querySelectorAll("button").forEach(b => b.disabled = false); }
   });
   const who = a.connector ? a.connector.name : "外掛";
-  const head = a.reason === "new_url" ? "要開啟這個網址嗎？" : a.message ? `${who} 需要你確認` : a.reason ? `外掛 ${a.name} 要連到外部網站` : `允許 ${who} 執行「${a.connector.title}」？`;
-  const note = a.reason === "new_url" ? "這個網址是 AI 自己產生的，不是你提供或搜尋到的。請確認裡面沒有夾帶你的資料。" : a.message || (a.reason ? "這個對話已讀取過你的私人資料，下面的內容會送到外部網站。" : a.read_only ? "讀取資料，不會更改內容。" : "這個動作可能會更改你的資料。");
+  const head = a.reason === "schedule" ? "要建立這個排程嗎？" : a.reason === "new_url" ? "要開啟這個網址嗎？" : a.message ? `${who} 需要你確認` : a.reason ? `外掛 ${a.name} 要連到外部網站` : `允許 ${who} 執行「${a.connector.title}」？`;
+  const note = a.reason === "schedule" ? "時間到時 AI 會自己執行，並使用你目前開啟的連接器。隨時可以在「排程」停用。" : a.reason === "new_url" ? "這個網址是 AI 自己產生的，不是你提供或搜尋到的。請確認裡面沒有夾帶你的資料。" : a.message || (a.reason ? "這個對話已讀取過你的私人資料，下面的內容會送到外部網站。" : a.read_only ? "讀取資料，不會更改內容。" : "這個動作可能會更改你的資料。");
   card.append(el("div", { className: "row" }, a.connector ? logo(a.connector) : icon("shield"), el("div", { className: "text" }, el("h3", { textContent: head }), el("div", { className: "dim", textContent: note }))));
-  if (a.args) card.append(el("div", { className: "actions" }), pre(a.args));
+  if (a.reason === "schedule") card.append(el("div", { className: "actions" }), el("div", {}, el("strong", { textContent: a.args.title })), el("div", { className: "dim", textContent: `${REPEAT[a.args.repeat]} · 第一次 ${when(a.args.next_run)}` }), pre(a.args.prompt));
+  else if (a.args) card.append(el("div", { className: "actions" }), pre(a.args));
   for (const [key, s] of Object.entries(a.schema?.properties || {})) {
     const label = s.title || key;
     const input = s.enum ? el("select", {}, s.enum.map(v => el("option", { value: v, textContent: v })))
@@ -153,7 +129,7 @@ function approvalView(a) {
     fields[key] = input;
     card.append(el("label", { className: "field" }, s.type === "boolean" ? [input, label] : [label, input]));
   }
-  card.append(el("div", { className: "actions" }, btn(a.message ? "同意" : "允許這次", decide("once"), "solid"), a.can_always ? btn("一律允許", decide("always")) : null, btn("拒絕", decide("deny"))));
+  card.append(el("div", { className: "actions" }, btn(a.reason === "schedule" ? "建立" : a.message ? "同意" : "允許這次", decide("once"), "solid"), a.can_always ? btn("一律允許", decide("always")) : null, btn("拒絕", decide("deny"))));
   return card;
 }
 
@@ -177,13 +153,23 @@ function renderConversations() {
       }) }, icon("trash"))));
   }
   $("conversations").replaceChildren(...nodes);
-  $("title").textContent = state.conversations.find(c => c.id === state.cid)?.title || "";
+  const current = state.conversations.find(c => c.id === state.cid);
+  $("title").textContent = current?.title || (state.project && !state.cid ? projectOf(state.project)?.name : "") || "";
+  $("share-open").hidden = $("move").hidden = !current;
+  $("move").hidden ||= !state.projects.length;
+  $("move").replaceChildren(el("option", { value: "", textContent: "不屬於專案" }), ...state.projects.map(p => el("option", { value: p.id, textContent: p.name })));
+  $("move").value = current?.project_id || "";
+  $("projects").replaceChildren(...state.projects.map(p => el("button", { type: "button", className: "nav" + (p.id === state.project && !state.cid ? " active" : ""), onclick: guard(() => { closeSidebarOnMobile(); return openProject(p.id); }) }, icon("folder"), el("span", { className: "clip", textContent: p.name }))));
 }
-async function loadConversations() { state.conversations = await json("/conversations"); renderConversations(); }
+async function loadConversations() { [state.conversations, state.projects] = await Promise.all([json("/conversations"), json("/projects")]); renderConversations(); }
 const closeSidebarOnMobile = () => { if (innerWidth <= 760) document.body.classList.add("collapsed"); };
-function newConversation() {
-  state.seq++; state.cid = null; state.streaming = null; state.snapshot = ""; state.sources = {};
+function reset() {
+  closeCanvas(); setResearch(false);
+  state.seq++; state.last = null; state.cid = null; state.streaming = null; state.snapshot = ""; clearSources();
   setAttachments([]); setBusy(false);
+}
+function newConversation() {
+  reset(); state.project = null;
   history.replaceState(null, "", "/");
   document.body.classList.add("fresh");
   $("messages").replaceChildren(el("div", { className: "hello" }, el("h2", { textContent: "今天想完成什麼？" })));
@@ -195,19 +181,22 @@ async function openConversation(cid, polling) {
   const c = await json("/conversations/" + cid);
   if (seq !== state.seq) return;
   if (!polling && cid !== state.cid) setAttachments([]);
-  if (cid !== state.cid) state.sources = {};
-  state.cid = cid; state.streaming = null;
+  if (cid !== state.cid) { clearSources(); closeCanvas(); }
+  state.cid = cid; state.project = c.project_id; state.streaming = null;
   history.replaceState(null, "", "#" + cid);
   const snapshot = JSON.stringify([c.messages, c.approvals, c.running]);
   if (!polling || snapshot !== state.snapshot) {  // re-render only on change, so half-filled forms survive polling
     state.snapshot = snapshot;
     const nodes = [];
-    let turn = null;
+    let turn = null, summarized = !c.summary_until;
+    state.last = null;
     const open = () => turn || (nodes.push(turn = el("div", { className: "msg" })), turn);
     for (const m of c.messages) {
-      if (m.role === "user") { nodes.push(userView(m)); turn = null; } else open().append(...m.blocks.map(blockView));
+      if (!summarized && m.id > c.summary_until) { summarized = true; nodes.push(el("div", { className: "msg" }, step(icon("memory"), "以上內容已整理成摘要給 AI", markdown(c.summary)))); }
+      if (m.role === "user") { if (turn) turnTools(turn); nodes.push(userView(m)); turn = null; } else open().append(...m.blocks.map(blockView));
     }
     if (c.running) open().append(...c.approvals.map(approvalView), el("div", { className: "dim running", textContent: c.approvals.length ? "等待你的決定" : "處理中…" }));
+    else if (turn) turnTools(turn);
     document.body.classList.toggle("fresh", !nodes.length);
     $("messages").replaceChildren(...nodes);
     setBusy(c.running);
@@ -226,26 +215,27 @@ function setAttachments(list) {
   $("attachments").replaceChildren(...list.map(n => el("button", { type: "button", className: "file", ariaLabel: "移除 " + n, onclick: () => setAttachments(state.attachments.filter(x => x !== n)) }, icon("file"), n, icon("x"))));
 }
 async function ensureConversation() {
-  if (!state.cid) { state.cid = (await json("/conversations", "POST")).id; history.replaceState(null, "", "#" + state.cid); }
+  if (!state.cid) { state.cid = (await json("/conversations", "POST", { project_id: state.project })).id; history.replaceState(null, "", "#" + state.cid); }
   return state.cid;
 }
 
 // ---------- chat ----------
-async function send() {
-  const text = $("input").value.trim();
-  if (!text && !state.attachments.length) return;
+async function send(again) {
+  const text = again ? again.text : $("input").value.trim(), files = again ? again.files : state.attachments, research = state.research;
+  if (!text && !files.length) return;
   setBusy(true);
   let res, cid;
-  const files = state.attachments;
   try {
     cid = await ensureConversation();
-    res = await api(`/conversations/${cid}/chat`, "POST", { text, attachments: files, model: $("model").value, level: $("level").value, connectors: activeConnectors().map(c => c.id) });
+    res = await api(`/conversations/${cid}/chat`, "POST", { text, attachments: files, replace: again?.replace, research, model: $("model").value, level: $("level").value, connectors: activeConnectors().map(c => c.id) });
   } catch (e) { setBusy(false); throw e; }
-  $("input").value = ""; resize(); setAttachments([]);
-  if (document.body.classList.contains("fresh")) { document.body.classList.remove("fresh"); $("messages").replaceChildren(); }
+  if (again) { while (again.node.nextSibling) again.node.nextSibling.remove(); again.node.remove(); }
+  else { $("input").value = ""; resize(); setAttachments([]); }
+  setResearch(false);
+  if (document.body.classList.contains("fresh") || $("messages").querySelector(".project")) { document.body.classList.remove("fresh"); $("messages").replaceChildren(); }
   const turn = el("div", { className: "msg" }), wait = el("div", { className: "dim running", textContent: "思考中…" });
   turn.append(wait);
-  $("messages").append(userView({ blocks: [{ text }], files }), turn);
+  $("messages").append(userView({ id: Number(res.headers.get("X-Message-Id")), blocks: [{ text }], files }), turn);
   scroll(true);
   const token = state.streaming = {};
   loadConversations().catch(() => {});
@@ -263,7 +253,9 @@ async function send() {
     if (ev.type === "text" || ev.type === "thought") {
       if (block?.type === ev.type) { block.text += ev.text; if (!pending) { pending = true; requestAnimationFrame(paint); } } else start({ ...ev });
     } else if (ev.type === "tool_start") start({ ...ev, type: "tool", running: true });
-    else if (ev.type === "tool_end") { if (ev.extension_id) await loadExtensions(); block = { ...ev, type: "tool" }; paint(); block = null; }
+    else if (ev.type === "tool_end") { if (ev.extension_id) await loadExtensions(); block = { ...ev, type: "tool" }; paint(); block = null; if (ev.preview && innerWidth > 1000) await openCanvas(ev.preview); }
+    else if (ev.type === "tool_progress") { if (block?.type === "tool") { block.progress = ev.text; paint(); } }
+    else if (ev.type === "status") wait.textContent = ev.text;
     else if (ev.type === "approval") { wait.hidden = true; wait.before(approvalView(ev)); scroll(); }
     else if (ev.type === "approval_done") { wait.hidden = false; document.querySelector(`[data-approval="${ev.id}"]`)?.remove(); }
     else if (ev.type === "usage" || ev.type === "error") { start(ev); block = null; }
@@ -280,7 +272,7 @@ async function send() {
       for (const e of events) if (state.streaming === token) await handle(JSON.parse(e.slice(6)));
     }
   } finally {
-    if (state.streaming === token) { if (pending) paint(); wait.remove(); turn.querySelectorAll("[data-approval]").forEach(n => n.remove()); state.streaming = null; setBusy(false); }
+    if (state.streaming === token) { if (pending) paint(); wait.remove(); turn.querySelectorAll("[data-approval]").forEach(n => n.remove()); turnTools(turn); scroll(); state.streaming = null; setBusy(false); }
   }
 }
 const submit = guard(async () => { if (state.busy) { if (state.cid) await api(`/conversations/${state.cid}/stop`, "POST"); } else await send(); });
@@ -297,7 +289,8 @@ function toggleMenu(open = $("plus-menu").hidden) {
   $("plus").setAttribute("aria-expanded", open);
   if (!open) return;
   $("plus-menu").replaceChildren(
-    el("button", { type: "button", className: "nav", onclick: () => { toggleMenu(false); $("file").click(); } }, icon("clip"), "上傳檔案"), el("hr"),
+    el("button", { type: "button", className: "nav", onclick: () => { toggleMenu(false); $("file").click(); } }, icon("clip"), "上傳檔案"),
+    el("button", { type: "button", className: "nav", onclick: () => { toggleMenu(false); setResearch(!state.research); $("input").focus(); } }, icon("search"), "深入研究", el("span", { className: "dim", textContent: "較久、較完整" })), el("hr"),
     ...usable().map(c => el("label", { className: "nav toggle" }, logo(c, true), c.name, el("input", { type: "checkbox", role: "switch", checked: !state.off.has(c.id), onchange: e => {
       e.target.checked ? state.off.delete(c.id) : state.off.add(c.id);
       localStorage.off = JSON.stringify([...state.off]); renderComposer();
@@ -306,12 +299,12 @@ function toggleMenu(open = $("plus-menu").hidden) {
 }
 
 // ---------- settings ----------
-const PANES = { connectors: connectorsPane, knowledge: knowledgePane, extensions: extensionsPane, memory: memoryPane };
+const panes = () => ({ connectors: connectorsPane, knowledge: knowledgePane, extensions: extensionsPane, memory: memoryPane, schedules: schedulesPane });  // a function: workspace.js loads later
 const openSettings = guard(async tab => {
   document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
   if (!$("settings").open) $("settings").showModal();
   closeSidebarOnMobile();
-  await PANES[tab]();
+  await panes()[tab]();
 });
 const pane = (...nodes) => { $("pane").replaceChildren(...nodes.flat().filter(Boolean)); document.querySelector(".pane").scrollTop = 0; };
 const backTo = fn => el("button", { type: "button", className: "btn", onclick: guard(fn) }, icon("back"), "返回");
@@ -414,28 +407,36 @@ async function extensionsPane() {
   pane(el("h2", { textContent: "技能與外掛" }), el("p", { className: "dim", textContent: "技能教 AI 怎麼做事，外掛給 AI 新的計算或公開 API。在對話中描述需求即可建立，由你核准後生效。需要登入的服務請用連接器。" }),
     el("div", { className: "actions" }, ask("用對話建立技能", "建立一個技能："), ask("用對話建立外掛", "建立一個外掛：")), state.extensions.map(e => extensionCard(e.id)));
 }
-async function knowledgePane() {
-  const list = await json("/documents"), input = el("input", { type: "file", multiple: true, hidden: true, accept: ".pdf,.docx,.xlsx,.txt,.md,.csv,.json,.html,.htm" });
+function uploader(project, refresh) {
+  const query = project ? "?project_id=" + project : "";
+  return async () => {
+  const list = await json("/documents" + query), input = el("input", { type: "file", multiple: true, hidden: true, accept: ".pdf,.docx,.xlsx,.txt,.md,.csv,.json,.html,.htm" });
   const upload = btn("上傳文件", () => input.click(), "solid");
   input.onchange = guard(async () => {
     upload.disabled = true; upload.textContent = "上傳中…";
-    try { for (const f of input.files) { const form = new FormData(); form.append("file", f); await api("/documents", "POST", form); } }
-    finally { const message = $("settings-error").textContent; await knowledgePane(); $("settings-error").textContent = message; }
+    try { for (const f of input.files) { const form = new FormData(); form.append("file", f); await api("/documents" + query, "POST", form); } }
+    finally { const message = $("settings-error").textContent; await refresh(); if (message) notice(message); }
   });
   const status = { processing: ["處理中", "warn"], ready: ["可搜尋", "ok"], failed: ["失敗", "warn"] };
   const table = el("div", { className: "list" }, list.map(d => el("div", { className: "row" }, icon("file"),
     el("div", { className: "text" }, el("div", { textContent: d.name }), el("div", { className: "dim", textContent: d.error || `${(d.bytes / 1024).toFixed(0)} KB${d.chunks ? ` · ${d.chunks} 段` : ""}` })),
     el("span", { className: "pill " + status[d.status][1], textContent: status[d.status][0] }),
-    d.status === "failed" ? btn("重試", guard(async () => { await api(`/documents/${d.id}/retry`, "POST"); await knowledgePane(); })) : null,
-    el("button", { type: "button", className: "icon-btn", ariaLabel: "刪除 " + d.name, onclick: guard(async () => { if (confirm(`從知識庫刪除「${d.name}」？`)) { await api("/documents/" + d.id, "DELETE"); await knowledgePane(); } }) }, icon("trash")))));
-  table.dataset.docs = "1";
+    d.status === "failed" ? btn("重試", guard(async () => { await api(`/documents/${d.id}/retry`, "POST"); await refresh(); })) : null,
+    el("button", { type: "button", className: "icon-btn", ariaLabel: "刪除 " + d.name, onclick: guard(async () => { if (confirm(`從知識庫刪除「${d.name}」？`)) { await api("/documents/" + d.id, "DELETE"); await refresh(); } }) }, icon("trash")))));
+  table.dataset.docs = project || "all";
+  if (list.some(d => d.status === "processing")) setTimeout(() => { if (table.isConnected) refresh().catch(e => notice(e.message)); }, 1500);
+  return [el("div", { className: "actions" }, upload, input), el("h4"), list.length ? table : null];
+  };
+}
+async function knowledgePane() {
   pane(el("h2", { textContent: "知識庫" }), el("p", { className: "dim", textContent: "上傳文件後，AI 會在每個對話中依內容搜尋並附上出處。支援 PDF、Word、Excel、Markdown、文字與網頁檔，每份上限 8 MB。" }),
-    el("div", { className: "actions" }, upload, input), el("h4"), list.length ? table : null);
-  if (list.some(d => d.status === "processing")) setTimeout(() => { if ($("settings").open && document.querySelector("[data-docs]")) knowledgePane().catch(e => notice(e.message)); }, 1500);
+    await uploader(null, knowledgePane)());
 }
 async function memoryPane() {
-  const list = await json("/memories");
-  pane(el("h2", { textContent: "記憶" }), el("p", { className: "dim", textContent: "這些內容會帶進每個對話。" }), el("h4"),
+  const [list, { text }] = await Promise.all([json("/memories"), json("/instructions")]);
+  const input = el("textarea", { value: text, rows: 6, maxLength: 8000, placeholder: "例如：我是後端工程師，回答請先講結論，程式範例用 Python。" });
+  const save = btn("儲存", guard(async () => { await api("/instructions", "PUT", { text: input.value }); save.textContent = "已儲存"; setTimeout(() => save.textContent = "儲存", 1500); }), "solid");
+  pane(el("h2", { textContent: "個人化" }), el("label", { className: "field" }, "自訂指示：每個對話都會遵守", input), el("div", { className: "actions" }, save), el("h4", { textContent: "記憶" }), el("p", { className: "dim", textContent: "AI 記住的事，會帶進每個對話。" }), el("h4"),
     list.length ? el("div", { className: "list" }, list.map(m => el("div", { className: "row" }, el("div", { className: "text", textContent: m.text }),
       el("button", { type: "button", className: "icon-btn", ariaLabel: "刪除記憶", onclick: guard(async () => { await api("/memories/" + m.id, "DELETE"); await memoryPane(); }) }, icon("trash")))))
       : el("p", { className: "dim", textContent: "還沒有記憶。在對話中說「記住我喜歡簡短的回答」就會加入。" }));
@@ -455,7 +456,8 @@ const init = guard(async () => {
   fillLevels();
   await Promise.all([loadExtensions(), loadConnectors()]);
   const hash = location.hash.slice(1);
-  if (/^[0-9a-f]{32}$/.test(hash)) await openConversation(hash).catch(newConversation); else newConversation();
+  await loadConversations();
+  if (/^[0-9a-f]{32}$/.test(hash)) await openConversation(hash).catch(newConversation); else if (hash.startsWith("project=") && projectOf(hash.slice(8))) await openProject(hash.slice(8)); else newConversation();
   if (hash.startsWith("connected=")) { await openSettings("connectors"); if (hash !== "connected=ok") notice("授權沒有完成，請再試一次。"); }
   else if (!state.config.has_key) notice("找不到 GEMINI_API_KEY，請檢查 .env");
   else if (!state.config.sandbox) notice("沙盒未就緒，無法執行程式碼");
@@ -488,4 +490,4 @@ $("file").onchange = guard(async () => {
   } finally { $("file").value = ""; }
 });
 if (innerWidth <= 760) document.body.classList.add("collapsed");
-init();
+document.addEventListener("DOMContentLoaded", init);  // after every script has loaded

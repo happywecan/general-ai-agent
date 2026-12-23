@@ -197,7 +197,8 @@ def test_edited_migration_is_refused(data):
         with pytest.raises(RuntimeError, match="was edited"):
             db.migrate()
     finally:
-        db.run("DROP TABLE schema_migrations, conversations, messages, memories, extensions, connectors, documents, chunks")
+        db.run("DROP TABLE schema_migrations, conversations, messages, memories, extensions, connectors, documents, chunks, "
+               "projects, settings, schedules, shares")
 
 
 def test_sqlite_import(data, tmp_path):

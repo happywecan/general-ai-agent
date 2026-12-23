@@ -42,14 +42,9 @@ def was_seen(url, text) -> bool:
     return same_page(url) in known
 
 
-async def read(ctx, url) -> dict:
-    """A URL the model composed itself could smuggle private data out, so only URLs that already
-    appeared in the user's messages, search results or read pages open without asking."""
+async def fetch(url) -> tuple[str, str, str]:
+    """Returns (final address, title, text). The page itself is parsed in the sandbox."""
     safe_http.check_url(url)
-    if not was_seen(url, ctx.seen):
-        answer = await approvals.ask(ctx, name="read_url", args={"url": url}, reason="new_url")
-        if answer["decision"] == "deny":
-            return {"error": "The user declined opening this address. Do not retry it."}
     body = bytearray()
     async with safe_http.client(follow_redirects=True, max_redirects=5,
                                 headers={"User-Agent": "Mozilla/5.0 (compatible; general-ai-agent)"}) as http:
@@ -70,10 +65,20 @@ async def read(ctx, url) -> dict:
     if not suffix:
         raise ValueError(f"cannot read content of type {kind or 'unknown'}")
     text = "\n\n".join(t for _, t in await parsing.extract(bytes(body), suffix))
-    ctx.web_refs += 1
     title = re.search(r"^title: (.+)$", text[:2000], re.M)
+    return final, title[1][:200] if title else final, text
+
+
+async def read(ctx, url) -> dict:
+    """A URL the model composed itself could smuggle private data out, so only URLs that already
+    appeared in the user's messages, search results or read pages open without asking."""
+    if not was_seen(url, ctx.seen):
+        answer = await approvals.ask(ctx, name="read_url", args={"url": url}, reason="new_url")
+        if answer["decision"] == "deny":
+            return {"error": "The user declined opening this address. Do not retry it."}
+    final, title, text = await fetch(url)
+    ctx.web_refs += 1
     out = text[:MAX_TEXT] + ("\n...[truncated]" if len(text) > MAX_TEXT else "")
     ctx.seen += "\n" + out
-    return {"content": out, "sources": [{"ref": f"W{ctx.web_refs}", "url": final,
-                                         "title": title[1][:200] if title else final}]}
+    return {"content": out, "sources": [{"ref": f"W{ctx.web_refs}", "url": final, "title": title}]}
 

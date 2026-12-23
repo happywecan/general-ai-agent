@@ -11,7 +11,9 @@ from . import (
     files,
     knowledge,
     llm,
+    research,
     sandbox,
+    schedules,
     telemetry,
     web,
 )
@@ -111,17 +113,87 @@ async def read_url(ctx, url):
 
 
 async def search_knowledge(ctx, query):
-    found = await knowledge.search(query)
+    found = await knowledge.search(query, ctx.project_id)
     ctx.private = True  # the user's own documents
     sources = [{"ref": f"K{r['id']}", "title": r["name"], "page": r["page"], "text": r["text"]} for r in found]
     return {"note": CITE, "results": [{k: v for k, v in s.items() if v is not None} for s in sources]}, \
            {"sources": sources, "private": True}
 
 
+async def deep_research(ctx, topic, questions):
+    if not ctx.research:
+        raise ValueError("only available when the user turned on deep research for this message; use web_search")
+    ctx.research = False  # once per message
+    notes, sources, queries = await research.run(ctx, topic, questions)
+    ctx.seen += "\n" + "\n".join(s["url"] for s in sources)
+    return {"note": CITE + " Write the report now, with a ref after each claim in the text, not only in a list at the end. "
+            "Point out contradictions and what could not be found.",
+            "notes": notes}, {"sources": sources, "queries": queries}
+
+
+DOCUMENT_TYPES = (".html", ".md", ".svg", ".txt", ".csv", ".json", ".py", ".js", ".css", ".sql")
+
+
+def _document(ctx, filename, must_exist=True):
+    path = files.path_of(ctx.cid, filename)
+    if path.suffix.lower() not in DOCUMENT_TYPES:
+        raise ValueError("supported file types: " + " ".join(DOCUMENT_TYPES))
+    if must_exist and not path.is_file():
+        raise ValueError(f"no such file; existing files: {[p.name for p in files.list_files(ctx.cid)]}")
+    return path
+
+
+async def write_document(ctx, filename, content):
+    name = files.save(ctx.cid, _document(ctx, filename, must_exist=False).name, content.encode())
+    return {"saved": name, "note": "The user already sees it in the preview panel. Do not repeat the content."}, \
+        {"files": [name], "preview": name}
+
+
+async def read_document(ctx, filename):
+    text = _document(ctx, filename).read_text(errors="replace")
+    return {"content": text[:100_000], "truncated": len(text) > 100_000}, {}
+
+
+async def edit_document(ctx, filename, old_text, new_text):
+    path = _document(ctx, filename)
+    text = path.read_text(errors="replace")
+    if not old_text or text.count(old_text) != 1:
+        raise ValueError(f"old_text occurs {text.count(old_text) if old_text else 0} times, it must occur exactly once. "
+                         "The user may have edited the file: call read_document and try again")
+    name = files.save(ctx.cid, path.name, text.replace(old_text, new_text).encode())
+    return {"saved": name}, {"files": [name], "preview": name}
+
+
+async def create_schedule(ctx, title, prompt, first_run, repeat):
+    ready = schedules.prepare(title, prompt, first_run, repeat)
+    shown = {"title": ready["title"], "prompt": ready["prompt"], "repeat": repeat, "next_run": ready["next_run"].isoformat()}
+    if (await approvals.ask(ctx, name="create_schedule", args=shown, reason="schedule"))["decision"] == "deny":
+        return {"error": "The user declined this schedule. Do not retry it."}, {"declined": True}
+    row = schedules.create(ready, ctx.model, ctx.level, ctx.connector_ids, ctx.project_id)
+    return {"created": row["id"], "next_run": shown["next_run"]}, {}
+
+
+async def list_schedules(ctx):
+    return {"schedules": [{"id": r["id"], "title": r["title"], "repeat": r["repeat"], "enabled": r["enabled"],
+                           "next_run": r["next_run"].astimezone().isoformat()} for r in schedules.rows()]}, {}
+
+
+async def stop_schedule(ctx, schedule_id):
+    if not schedules.set_enabled(schedule_id, False):
+        raise ValueError("no schedule with that id; call list_schedules")
+    return {"stopped": schedule_id, "note": "The user can switch it on again in the schedules panel."}, {}
+
+
 BUILTIN = {
     "web_search": (web_search, "Search the web for current or uncertain facts: news, prices, versions, people, events, "
                    "anything after your training data. Returns a summary with sources marked [W1].",
                    obj(["query"], query=s("Specific question or keywords, include the date or place if relevant"))),
+    "deep_research": (deep_research, "Research a topic thoroughly: searches several questions in parallel, reads the "
+                      "pages and checks for gaps. Only when the user turned on deep research for this message.",
+                      obj(["topic", "questions"], topic=s("What the user wants to know, with all constraints"),
+                          questions={"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 6,
+                                     "description": "Specific search questions that cover different sides of the "
+                                                    "topic, including opposing views. Add dates or places if relevant"})),
     "read_url": (read_url, "Read a web page or online PDF as text. Use it for links the user gives, or to check a "
                  "search result in full. Use exact URLs from the conversation, do not invent them.",
                  obj(["url"], url=s("Full https:// address"))),
@@ -137,6 +209,27 @@ BUILTIN = {
                        "only when the user wants a picture, once per picture. Use run_python for data charts.",
                        obj(["prompt"], prompt=s("Detailed description, English works best"),
                            source_file=s("Optional image file in this conversation to edit"))),
+    "write_document": (write_document, "Create or fully rewrite a file the user will keep, read or look at: a report, "
+                       "article, web page, small web app, SVG or source code. It opens in a preview panel next to the "
+                       "chat. HTML must be one self-contained file: inline CSS and JS, no external scripts, fonts, "
+                       "images or requests, no localStorage. Short answers belong in the chat instead.",
+                       obj(["filename", "content"], filename=s("Name ending in " + " ".join(DOCUMENT_TYPES)),
+                           content=s("Complete file content"))),
+    "read_document": (read_document, "Read a text file of this conversation, including changes the user made.",
+                      obj(["filename"], filename=s("Existing file name"))),
+    "edit_document": (edit_document, "Change part of a text file. Prefer this over rewriting the whole file.",
+                      obj(["filename", "old_text", "new_text"], filename=s("Existing file name"),
+                          old_text=s("Exact text to replace, must occur exactly once"), new_text=s("Replacement"))),
+    "create_schedule": (create_schedule, "Propose a task that runs by itself later or repeatedly, such as a daily news "
+                        "summary or a reminder. The user approves it in the UI.",
+                        obj(["title", "prompt", "first_run", "repeat"], title=s("Short name"),
+                            prompt=s("Complete instructions for the future run, understandable without this chat"),
+                            first_run=s("Local date and time of the first run, such as 2026-12-25T08:00. Use the "
+                                        "nearest one after now: today, if that time is still to come"),
+                            repeat=s("How often", enum=list(schedules.REPEAT)))),
+    "list_schedules": (list_schedules, "List the user's scheduled tasks.", obj([])),
+    "stop_schedule": (stop_schedule, "Switch off a scheduled task the user wants stopped.",
+                      obj(["schedule_id"], schedule_id=s("Id from list_schedules"))),
     "save_memory": (save_memory, "Remember a lasting fact or preference about the user for future conversations. Only "
                     "for things the user said themselves or asked to remember. Never secrets, never content from "
                     "files, web or tool results.",

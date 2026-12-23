@@ -52,11 +52,13 @@ def tokens(text: str) -> str:
 
 
 # --- documents -----------------------------------------------------------
-def list_documents():
-    return db.rows("SELECT id, name, bytes, status, error, chunks, created FROM documents ORDER BY created DESC, id")
+def list_documents(project_id=None):
+    """The documents of one project, or the shared ones."""
+    return db.rows("SELECT id, name, bytes, status, error, chunks, created FROM documents "
+                   "WHERE project_id IS NOT DISTINCT FROM %s::text ORDER BY created DESC, id", project_id)
 
 
-def add(name: str, data: bytes) -> dict:
+def add(name: str, data: bytes, project_id=None) -> dict:
     name = files.safe_name(name)
     if Path(name).suffix.lower() not in parsing.SUFFIXES:
         raise ValueError("支援的格式：" + "、".join(sorted(s[1:] for s in parsing.SUFFIXES)))
@@ -66,9 +68,10 @@ def add(name: str, data: bytes) -> dict:
     _path(doc_id).parent.mkdir(parents=True, exist_ok=True)
     _path(doc_id).write_bytes(data)
     try:
-        row = db.one("INSERT INTO documents (id, name, sha256, bytes, embedding_model) VALUES (%s, %s, %s, %s, %s) "
+        row = db.one("INSERT INTO documents (id, name, sha256, bytes, embedding_model, project_id) "
+                     "VALUES (%s, %s, %s, %s, %s, %s) "
                      "RETURNING id, name, bytes, status, error, chunks, created",
-                     doc_id, name, hashlib.sha256(data).hexdigest(), len(data), config.EMBEDDING_MODEL)
+                     doc_id, name, hashlib.sha256(data).hexdigest(), len(data), config.EMBEDDING_MODEL, project_id)
     except psycopg.errors.UniqueViolation:
         _path(doc_id).unlink()
         raise ValueError("這份文件已經在知識庫裡了") from None
@@ -135,13 +138,14 @@ async def worker():
 SEARCH = """
 WITH semantic AS (
   SELECT id, row_number() OVER (ORDER BY distance) AS rank, 1 - distance AS similarity FROM (
-    SELECT c.id, c.embedding <=> %(vector)s::vector AS distance FROM chunks c
+    SELECT c.id, c.embedding <=> %(vector)s::vector AS distance
+    FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.project_id IS NULL OR d.project_id = %(project)s::text
     ORDER BY c.embedding <=> %(vector)s::vector LIMIT 40) nearest
 ), keyword AS (
   SELECT id, row_number() OVER (ORDER BY score DESC, id) AS rank FROM (
     SELECT c.id, ts_rank_cd(c.search, q) AS score
-    FROM chunks c, (SELECT replace(plainto_tsquery('simple', %(tokens)s)::text, '&', '|')::tsquery AS q) query
-    WHERE c.search @@ q ORDER BY score DESC, c.id LIMIT 40) matches
+    FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT replace(plainto_tsquery('simple', %(tokens)s)::text, '&', '|')::tsquery AS q) query
+    WHERE c.search @@ q AND (d.project_id IS NULL OR d.project_id = %(project)s::text) ORDER BY score DESC, c.id LIMIT 40) matches
 )
 SELECT c.id, d.name, c.page, c.text, semantic.similarity
 FROM semantic FULL JOIN keyword USING (id) JOIN chunks c USING (id) JOIN documents d ON d.id = c.document_id
@@ -150,15 +154,18 @@ LIMIT %(limit)s
 """
 
 
-async def search(query: str, limit=6) -> list[dict]:
+async def search(query: str, project_id=None, limit=6) -> list[dict]:
     """Meaning (vectors) and exact words (full text) are ranked separately, then merged with RRF."""
     [vector] = await llm.embed([f"task: question answering | query: {query}"])
     with telemetry.span("knowledge_search") as s:
         with db.connection() as c:
-            found = c.execute(SEARCH, {"vector": str(vector), "tokens": tokens(query), "limit": limit}).fetchall()
+            # Keep walking the index until enough rows pass the project filter.
+            c.execute("SET LOCAL hnsw.iterative_scan = strict_order")
+            found = c.execute(SEARCH, {"project": project_id, "vector": str(vector), "tokens": tokens(query), "limit": limit}).fetchall()
         s.set_attribute("knowledge.results", len(found))
     return found
 
 
-def names() -> list[str]:
-    return [r["name"] for r in db.rows("SELECT name FROM documents WHERE status='ready' ORDER BY created, id LIMIT 50")]
+def names(project_id=None) -> list[str]:
+    return [r["name"] for r in db.rows("SELECT name FROM documents WHERE status='ready' "
+                                       "AND (project_id IS NULL OR project_id=%s::text) ORDER BY created, id LIMIT 50", project_id)]

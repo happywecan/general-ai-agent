@@ -15,6 +15,7 @@ Traditional Chinese; code, comments and commits are in English. README.md explai
 
 - Every change must pass lint and tests before it is pushed. Never skip, weaken or delete a test to get green.
 - A new feature or bug fix comes with a test that fails without it.
+- UI changes need `tests/test_browser.py` (real Chrome): API tests do not notice a page that fails to load.
 - `main` is always deployable: CI publishes images tagged with the commit SHA. Roll back with an older TAG.
 - Schema changes are a new file in `app/migrations`. Applied files are immutable (checksums are verified),
   and a migration must work while the previous version is still running.
@@ -33,8 +34,9 @@ Traditional Chinese; code, comments and commits are in English. README.md explai
 ## Security rules that must survive every change
 
 - Model output, files, web pages and connector results are untrusted data.
+- HTML written by the model is shown only through `/preview` (opaque origin, no network, never a top-level page).
 - Code and file parsing run only in the sandbox. Only `runner` may touch the Docker socket.
-- The model proposes, a human approves: skills, plugins, writes to connected services, unknown URLs.
+- The model proposes, a human approves: skills, plugins, schedules, writes to connected services, unknown URLs.
 - All outbound requests to addresses chosen by a user, model or server go through `safe_http.client()`.
 - Credentials are encrypted at rest and never reach the model, the browser or the logs.
 

@@ -16,7 +16,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --frozen
       - run: uv run ruff check
-      - run: node --check static/app.js
+      - run: for f in static/*.js; do node --check "$f"; done
       - run: uv lock --check
 
   secrets:

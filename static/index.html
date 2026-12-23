@@ -32,23 +32,31 @@
   <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.500"/><path d="M3.500 12h17M12 3.500c5 5 5 12 0 17M12 3.500c-5 5-5 12 0 17"/></symbol>
   <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="2.800"/><path d="M5 6v12c0 1.500 3 2.800 7 2.800s7-1.300 7-2.800V6M5 12c0 1.500 3 2.800 7 2.800s7-1.300 7-2.800"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M14 5h5v5M19 5l-8 8M10 6H7a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-3"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.500 7a2 2 0 0 1 2-2H10l2 2.500h6.500a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="M19.500 12a7.500 7.500 0 1 1-2.200-5.300L19.500 9M19.500 4.500V9H15"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V4M8 8l4-4 4 4M6 12v6a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-6"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="13" r="7.500"/><path d="M12 9v4l2.500 1.500M4 5l2.500-2M20 5l-2.500-2"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11M7.500 11l4.500 4.500 4.500-4.500M5 20h14"/></symbol>
 </svg>
 
 <aside id="sidebar">
   <div class="brand"><span>General Agent</span><button class="icon-btn" id="collapse" aria-label="收合側欄"><svg><use href="#i-panel"/></svg></button></div>
   <button id="new" class="nav"><svg><use href="#i-edit"/></svg>新對話</button>
   <label class="search"><svg><use href="#i-search"/></svg><input id="filter" type="search" placeholder="搜尋對話" aria-label="搜尋對話"></label>
+  <div class="group">專案<button class="icon-btn" id="project-new" aria-label="新增專案"><svg><use href="#i-plus"/></svg></button></div>
+  <nav id="projects" aria-label="專案"></nav>
   <nav id="conversations" aria-label="歷史對話"></nav>
   <div class="side-foot">
     <button class="nav" data-tab="connectors"><svg><use href="#i-plug"/></svg>連接器</button>
     <button class="nav" data-tab="knowledge"><svg><use href="#i-db"/></svg>知識庫</button>
     <button class="nav" data-tab="extensions"><svg><use href="#i-book"/></svg>技能與外掛<span id="draft-count" class="badge" hidden></span></button>
-    <button class="nav" data-tab="memory"><svg><use href="#i-memory"/></svg>記憶</button>
+    <button class="nav" data-tab="schedules"><svg><use href="#i-clock"/></svg>排程</button>
+    <button class="nav" data-tab="memory"><svg><use href="#i-memory"/></svg>個人化</button>
   </div>
 </aside>
 
 <main>
-  <header><button class="icon-btn" id="expand" aria-label="展開側欄"><svg><use href="#i-panel"/></svg></button><h1 id="title"></h1><span id="status" role="status"></span></header>
+  <header><button class="icon-btn" id="expand" aria-label="展開側欄"><svg><use href="#i-panel"/></svg></button><h1 id="title"></h1><span id="status" role="status"></span><select id="move" aria-label="所屬專案" hidden></select><button class="icon-btn" id="share-open" aria-label="分享" title="分享" hidden><svg><use href="#i-share"/></svg></button></header>
   <section id="messages"></section>
   <form id="composer">
     <div class="box">
@@ -56,6 +64,7 @@
       <textarea id="input" rows="1" placeholder="輸入訊息" aria-label="訊息"></textarea>
       <div class="bar">
         <button type="button" class="icon-btn" id="plus" aria-label="加入檔案與連接器" aria-haspopup="true" aria-expanded="false"><svg><use href="#i-plus"/></svg></button>
+        <div id="research"></div>
         <div id="active-connectors"></div>
         <span class="grow"></span>
         <select id="model" aria-label="模型"></select>
@@ -69,18 +78,27 @@
   </form>
 </main>
 
+<section id="canvas" aria-label="預覽">
+  <header><h2 id="canvas-name"></h2><span class="grow"></span><button class="btn solid" id="canvas-save" hidden>儲存</button><button class="btn" id="canvas-mode"></button><a class="icon-btn" id="canvas-download" aria-label="下載"><svg><use href="#i-down"/></svg></a><button class="icon-btn" id="canvas-close" aria-label="關閉預覽"><svg><use href="#i-x"/></svg></button></header>
+  <div id="canvas-body"></div>
+</section>
+
 <dialog id="settings" aria-label="設定">
   <nav class="tabs">
     <button data-tab="connectors"><svg><use href="#i-plug"/></svg>連接器</button>
     <button data-tab="knowledge"><svg><use href="#i-db"/></svg>知識庫</button>
     <button data-tab="extensions"><svg><use href="#i-book"/></svg>技能與外掛</button>
-    <button data-tab="memory"><svg><use href="#i-memory"/></svg>記憶</button>
+    <button data-tab="schedules"><svg><use href="#i-clock"/></svg>排程</button>
+    <button data-tab="memory"><svg><use href="#i-memory"/></svg>個人化</button>
   </nav>
   <section class="pane"><button class="icon-btn close" id="settings-close" aria-label="關閉"><svg><use href="#i-x"/></svg></button><p id="settings-error" role="alert"></p><div id="pane"></div></section>
 </dialog>
 <dialog id="source" aria-labelledby="source-title"><div class="pane"><button class="icon-btn close" id="source-close" aria-label="關閉"><svg><use href="#i-x"/></svg></button><h2 id="source-title"></h2><p id="source-text"></p></div></dialog>
+<dialog id="share" aria-labelledby="share-title"><div class="pane"><button class="icon-btn close" id="share-close" aria-label="關閉"><svg><use href="#i-x"/></svg></button><h2 id="share-title">分享對話</h2><div id="share-body"></div></div></dialog>
 <script src="vendor/marked.umd.js"></script>
 <script src="vendor/purify.min.js"></script>
+<script src="ui.js"></script>
 <script src="app.js"></script>
+<script src="workspace.js"></script>
 </body>
 </html>

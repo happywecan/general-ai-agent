@@ -86,8 +86,9 @@ def run(sql, *args) -> int:
 
 
 # --- conversations -------------------------------------------------------
-def create_conversation(title="新對話"):
-    return one("INSERT INTO conversations (id, title) VALUES (%s, %s) RETURNING *", uuid.uuid4().hex, title)
+def create_conversation(title="新對話", project_id=None):
+    return one("INSERT INTO conversations (id, title, project_id) VALUES (%s, %s, %s) RETURNING *",
+               uuid.uuid4().hex, title, project_id)
 
 
 def get_conversation(cid):
@@ -98,14 +99,40 @@ def add_messages(cid, items):
     """items: [(role, content_dict, ui_dict)], written atomically so that a tool call is
     never stored without its result (Gemini rejects such a history)."""
     with connection() as c:
-        c.cursor().executemany(
-            "INSERT INTO messages (conversation_id, role, content, ui) VALUES (%s, %s, %s, %s)",
-            [(cid, r, dumps(m), dumps(u)) for r, m, u in items])
+        ids = [c.execute("INSERT INTO messages (conversation_id, role, content, ui) VALUES (%s, %s, %s, %s) RETURNING id",
+                         (cid, r, dumps(m), dumps(u))).fetchone()["id"] for r, m, u in items]
         c.execute("UPDATE conversations SET updated=now() WHERE id=%s", (cid,))
+    return ids
 
 
 def get_messages(cid):
-    return rows("SELECT * FROM messages WHERE conversation_id=%s ORDER BY id", cid)
+    return rows("SELECT * FROM messages WHERE conversation_id=%s AND replaced IS NULL ORDER BY id", cid)
+
+
+def replace_from(cid, message_id):
+    """Hides a user message and everything after it. A summary that covered any of it is rebuilt later."""
+    with connection() as c:
+        if not c.execute("SELECT 1 FROM messages WHERE conversation_id=%s AND id=%s AND role='user' AND replaced IS NULL",
+                         (cid, message_id)).fetchone():
+            raise ValueError("message not found")
+        c.execute("UPDATE messages SET replaced=now() WHERE conversation_id=%s AND id>=%s AND replaced IS NULL",
+                  (cid, message_id))
+        c.execute("UPDATE conversations SET summary='', summary_until=0 WHERE id=%s AND summary_until>=%s",
+                  (cid, message_id))
+
+
+# --- settings and projects -----------------------------------------------
+def get_setting(key, default=""):
+    found = one("SELECT value FROM settings WHERE key=%s", key)
+    return found["value"] if found else default
+
+
+def set_setting(key, value):
+    run("INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value=excluded.value", key, value)
+
+
+def get_project(pid):
+    return one("SELECT * FROM projects WHERE id=%s", pid)
 
 
 # --- memories ------------------------------------------------------------

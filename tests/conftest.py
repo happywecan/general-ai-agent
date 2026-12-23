@@ -15,7 +15,8 @@ from app import config, db, main, sandbox  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def fresh_slots(monkeypatch):
+def isolated(monkeypatch):
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "")  # a forgotten fake must fail, not cost money
     monkeypatch.setattr(sandbox, "_slots", asyncio.Semaphore(2))  # a semaphore belongs to one event loop
 
 
@@ -33,7 +34,8 @@ def data(tmp_path, monkeypatch, database):
     monkeypatch.setattr(config, "FILES_DIR", tmp_path / "files")
     monkeypatch.setattr(config, "SANDBOX_URL", "")
     db.init()
-    db.run("TRUNCATE conversations, messages, memories, extensions, connectors, documents, chunks")
+    db.run("TRUNCATE conversations, messages, memories, extensions, connectors, documents, chunks, "
+           "projects, settings, schedules, shares")
     yield
     db.close()
 
