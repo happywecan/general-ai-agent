@@ -1,15 +1,17 @@
 import asyncio
 import json
+import secrets
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from mcp.client.oauth import OAuthError
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agent, config, db, files, sandbox
+from . import agent, approvals, config, connectors, db, files, sandbox
 
 running: dict[str, asyncio.Task] = {}
 
@@ -52,6 +54,28 @@ class ChatIn(BaseModel):
     model: str = config.DEFAULT_MODEL
     level: str = "low"
     attachments: list[str] = Field(default_factory=list, max_length=10)
+    connectors: list[str] = Field(default_factory=list, max_length=50)
+
+
+class ConnectorIn(BaseModel):
+    catalog: str = ""
+    auth: Literal["none", "token", "oauth", "oauth_auto"]
+    access: Literal["read", "write"] = "read"
+    name: str = Field("", max_length=100)
+    url: str = Field("", max_length=500)
+    token: str = Field("", max_length=4000)
+    client_id: str = Field("", max_length=500)
+    client_secret: str = Field("", max_length=500)
+
+
+class PolicyIn(BaseModel):
+    tools: list[str] = Field(min_length=1, max_length=200)
+    policy: Literal["allow", "ask", "block"]
+
+
+class DecisionIn(BaseModel):
+    decision: Literal["once", "always", "deny"]
+    content: dict = Field(default_factory=dict)
 
 
 class TitleIn(BaseModel):
@@ -92,7 +116,7 @@ def new_conversation():
 
 @app.get("/api/conversations/{cid}")
 def read_conversation(cid: str):
-    return {**conversation(cid), "running": cid in running,
+    return {**conversation(cid), "running": cid in running, "approvals": approvals.waiting(cid),
             "messages": [{"role": m["role"], **m["ui"]} for m in db.get_messages(cid)]}
 
 
@@ -179,7 +203,7 @@ async def chat(cid: str, body: ChatIn):
     queue: asyncio.Queue = asyncio.Queue()
 
     # The agent runs as its own task: closing the tab does not lose the answer, only Stop cancels it.
-    task = asyncio.create_task(agent.run(cid, body.model, body.level, queue.put_nowait))
+    task = asyncio.create_task(agent.run(cid, body.model, body.level, body.connectors, queue.put_nowait))
     running[cid] = task
 
     def finished(_):
@@ -194,6 +218,80 @@ async def chat(cid: str, body: ChatIn):
         yield 'data: {"type": "done"}\n\n'
 
     return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/conversations/{cid}/approvals/{aid}")
+async def decide(cid: str, aid: str, body: DecisionIn):
+    if not approvals.answer(cid, aid, body.model_dump()):
+        raise HTTPException(404, "這個請求已經處理過或過期")
+    return {"ok": True}
+
+
+# --- connectors ----------------------------------------------------------
+@app.exception_handler(connectors.ConnectorError)
+async def connector_error(_, e):
+    return JSONResponse({"detail": str(e)}, 400)
+
+
+def connector(xid):
+    if not (row := connectors.get(xid)):
+        raise HTTPException(404, "connector not found")
+    return row
+
+
+@app.get("/api/connectors")
+async def list_connectors():
+    shown = ("name", "icon", "url", "description", "publisher", "auth", "access", "token_url", "token_help",
+             "oauth_url", "oauth_help")
+    return {"ready": bool(config.SECRET_KEY),
+            "catalog": [{"id": k, **{f: e[f] for f in shown if f in e},
+                         **({"redirect_uri": connectors.redirect_uri(e["issuer"])} if "issuer" in e else {})}
+                        for k, e in connectors.CATALOG.items()],
+            "connected": [await connectors.public_view(r) for r in connectors.rows()]}
+
+
+@app.post("/api/connectors")
+async def add_connector(body: ConnectorIn):
+    return await connectors.public_view(await connectors.create(**body.model_dump()))
+
+
+@app.post("/api/connectors/{xid}/authorize")
+async def authorize_connector(xid: str, request: Request, response: Response):
+    if str(request.base_url).rstrip("/") != config.PUBLIC_URL:
+        raise HTTPException(400, f"請改用 {config.PUBLIC_URL} 開啟本站再連接")  # the cookie must match the callback host
+    session = request.cookies.get("agent_session") or secrets.token_urlsafe(32)
+    url = await connectors.authorize(connector(xid), session)
+    # Lax: the cookie must survive the top-level redirect back from the provider.
+    response.set_cookie("agent_session", session, httponly=True, samesite="lax", max_age=3600,
+                        secure=config.PUBLIC_URL.startswith("https://"))
+    return {"url": url}
+
+
+@app.get("/oauth/{issuer}/callback")
+async def oauth_callback(issuer: str, request: Request):
+    try:
+        await connectors.finish(str(request.url), request.cookies.get("agent_session", ""))
+        outcome = "ok"
+    except (OAuthError, ValueError):  # ValueError: no session cookie, or the tools could not be listed
+        outcome = "failed"
+    return RedirectResponse(f"/#connected={outcome}", 303)
+
+
+@app.post("/api/connectors/{xid}/refresh")
+async def refresh_connector(xid: str):
+    return await connectors.public_view(await connectors.refresh(connector(xid)))
+
+
+@app.post("/api/connectors/{xid}/policy")
+async def connector_policy(xid: str, body: PolicyIn):
+    connectors.set_policy(connector(xid), body.tools, body.policy)
+    return await connectors.public_view(connector(xid))
+
+
+@app.delete("/api/connectors/{xid}")
+async def delete_connector(xid: str):
+    await connectors.remove(connector(xid))
+    return {"ok": True}
 
 
 @app.get("/api/memories")

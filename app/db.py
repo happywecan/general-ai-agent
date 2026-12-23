@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS memories(
 CREATE TABLE IF NOT EXISTS extensions(
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL UNIQUE, description TEXT NOT NULL,
   spec TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL);
+""", """
+-- secret is encrypted; tools = pinned definitions; policies = {tool: allow|ask|block} set by the user
+CREATE TABLE connectors(
+  id TEXT PRIMARY KEY, catalog TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+  url TEXT NOT NULL UNIQUE, auth TEXT NOT NULL, access TEXT NOT NULL, secret TEXT NOT NULL,
+  tools TEXT NOT NULL, policies TEXT NOT NULL, created REAL NOT NULL);
 """]
 
 

@@ -1,7 +1,7 @@
 """Built-in tools. Each handler returns (result for the model, extra info for the UI)."""
 import time
 
-from . import config, db, extensions, files, llm, sandbox
+from . import approvals, config, connectors, db, extensions, files, llm, sandbox
 
 
 def obj(required, **props):
@@ -112,10 +112,11 @@ BUILTIN = {
 }
 
 
-def declarations(enabled):
+def declarations(enabled, connected):
     out = [llm.declare(n, d, schema) for n, (_, d, schema) in BUILTIN.items()]
     out += [llm.declare(extensions.PREFIX + e["name"], e["description"], e["spec"]["parameters"])
             for e in enabled if e["kind"] == "plugin"]
+    out += [llm.declare(n, t["description"], t["schema"]) for n, (_, t) in connected.items()]
     return out
 
 
@@ -132,9 +133,18 @@ async def execute(ctx, name, args):
                        name.removeprefix(extensions.PREFIX))
             if not e:
                 raise ValueError("plugin is not enabled")
-            result, new = await extensions.run_plugin(ctx.cid, db.get_extension(e["id"])["spec"], args)
+            e = db.get_extension(e["id"])
+            # Once private data from a connector is in this chat, a web request could carry it out.
+            if e["spec"]["runtime"] == "http" and ctx.private:
+                answer = await approvals.ask(ctx, name=e["name"], args=args, reason="private_data")
+                if answer["decision"] == "deny":
+                    return {"error": "The user declined this request. Do not retry it."}, {"ok": False, "declined": True}
+            result, new = await extensions.run_plugin(ctx.cid, e["spec"], args)
             saved, _ = _store(ctx.cid, new)
             result, ui = {**result, "saved_files": saved}, {"files": saved}
+        elif name in ctx.connected:
+            result, ui = await connectors.call(ctx, *ctx.connected[name], args)
+            ctx.private = ctx.private or ui["connector"]["private"]
         else:
             raise ValueError(f"unknown tool {name}")
         return result, {"ok": True, **ui}

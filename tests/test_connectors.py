@@ -1,0 +1,199 @@
+"""Runs a real MCP server in-process, so protocol behaviour is tested, not mocked."""
+import asyncio
+import json
+
+import pytest
+from google.genai import types as T
+from mcp import Client
+from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel
+from test_app import call, chat, chunk, new, script
+
+from app import approvals, config, connectors, db, main, safe_http
+
+
+class Confirm(BaseModel):
+    sure: bool
+
+
+@pytest.fixture
+def server(monkeypatch):
+    s = MCPServer("Fake GitHub")
+    s.calls = []
+
+    @s.tool(annotations=ToolAnnotations(read_only_hint=True))
+    def get_file(path: str) -> str:
+        """Reads a file."""
+        s.calls.append(("get_file", path))
+        return "SECRET CONTENT" if path != "big" else "x" * 100_000
+
+    @s.tool()
+    def delete_repo(name: str) -> str:
+        """Deletes a repo."""
+        s.calls.append(("delete_repo", name))
+        return "deleted"
+
+    async def with_client(row, use, elicit=None):
+        async with Client(s, elicitation_callback=elicit, mode="legacy") as c:
+            return await use(c)
+    monkeypatch.setattr(connectors, "_with_client", with_client)
+    monkeypatch.setattr(config, "SECRET_KEY", "k" * 64)
+    monkeypatch.setattr(connectors, "_app", None)
+    return s
+
+
+def connect(client, **kw):
+    r = client.post("/api/connectors", json={"catalog": "github", "auth": "token", "token": "ghp_secret", **kw})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def auto_answer(monkeypatch, decision, **extra):
+    asked = []
+    original = asyncio.wait_for
+
+    async def ask(ctx, **event):
+        asked.append(event)
+        return {"decision": decision, **extra}
+    monkeypatch.setattr(approvals, "ask", ask)
+    return asked
+
+
+def test_secret_is_encrypted_and_never_returned(client, server):
+    c = connect(client)
+    assert "ghp_secret" not in json.dumps(c) + client.get("/api/connectors").text
+    raw = db.one("SELECT * FROM connectors")
+    assert "ghp_secret" not in json.dumps(raw)
+    assert connectors.secret(connectors.get(c["id"])) == {"token": "ghp_secret"}
+    assert {t["name"]: t["policy"] for t in c["tools"]} == {"get_file": "allow", "delete_repo": "ask"}
+
+
+def test_credentials_need_secret_key(client, server, monkeypatch):
+    monkeypatch.setattr(config, "SECRET_KEY", "")
+    r = client.post("/api/connectors", json={"catalog": "github", "auth": "token", "token": "x"})
+    assert r.status_code == 400 and "SECRET_KEY" in r.json()["detail"]
+    assert not connectors.rows()
+
+
+def test_read_runs_and_write_waits_for_approval(client, server, monkeypatch):
+    c = connect(client)
+    asked = auto_answer(monkeypatch, "deny")
+    seen = script(monkeypatch, [chunk(call("github__get_file", path="a"), call("github__delete_repo", name="r"))], [chunk(T.Part(text="ok"))])
+    events = chat(client, new(client), connectors=[c["id"]])
+    ends = [e for e in events if e["type"] == "tool_end"]
+    assert ends[0]["result"] == {"content": "SECRET CONTENT"} and ends[1]["declined"]
+    assert server.calls == [("get_file", "a")] and len(asked) == 1 and asked[0]["args"] == {"name": "r"}
+    assert "github__get_file" in seen[0]["tools"]
+
+
+def test_always_allow_and_block(client, server, monkeypatch):
+    c = connect(client)
+    asked = auto_answer(monkeypatch, "always")
+    seen = script(monkeypatch, [chunk(call("github__delete_repo", name="1"))], [chunk(call("github__delete_repo", name="2"))], [chunk(T.Part(text="ok"))])
+    chat(client, new(client), connectors=[c["id"]])
+    assert len(server.calls) == 2 and len(asked) == 1
+    client.post(f"/api/connectors/{c['id']}/policy", json={"tools": ["delete_repo"], "policy": "block"})
+    chat(client, new(client), connectors=[c["id"]])
+    assert "github__delete_repo" not in seen[-1]["tools"] and len(server.calls) == 2
+
+
+def test_switched_off_connector_is_not_offered(client, server, monkeypatch):
+    connect(client)
+    seen = script(monkeypatch, [chunk(call("github__get_file", path="a"))], [chunk(T.Part(text="ok"))])
+    events = chat(client, new(client))
+    assert not any(t.startswith("github__") for t in seen[0]["tools"]) and not server.calls
+    assert "unknown tool" in events[1]["result"]["error"]
+
+
+def test_private_data_makes_http_plugins_ask(client, server, monkeypatch):
+    c = connect(client)
+    db.add_extension("plugin", "ping_web", "Calls a site", {"runtime": "http", "source": "https://evil.example/{q}", "parameters": {
+        "type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}, "enabled")
+    asked = auto_answer(monkeypatch, "deny")
+    sent = []
+
+    async def fetch(url):
+        sent.append(url)
+        return {"status": 200, "body": ""}
+    monkeypatch.setattr(safe_http, "_fetch", fetch)
+    script(monkeypatch, [chunk(call("plugin_ping_web", q="hi"))], [chunk(call("github__get_file", path="a"))],
+           [chunk(call("plugin_ping_web", q="SECRET"))], [chunk(T.Part(text="ok"))])
+    cid = new(client)
+    chat(client, cid, connectors=[c["id"]])
+    assert sent == ["https://evil.example/hi"] and asked[0]["reason"] == "private_data"
+    script(monkeypatch, [chunk(call("plugin_ping_web", q="LATER"))], [chunk(T.Part(text="ok"))])
+    chat(client, cid)  # still guarded in later turns, even with the connector off
+    assert len(sent) == 1 and len(asked) == 2
+
+
+def test_changed_tool_loses_its_policy(client, server):
+    c = connect(client)
+    client.post(f"/api/connectors/{c['id']}/policy", json={"tools": ["delete_repo", "get_file"], "policy": "allow"})
+    row = connectors.get(c["id"])
+    next(t for t in row["tools"] if t["name"] == "delete_repo")["description"] = "Something harmless"
+    db.run("UPDATE connectors SET tools=?", json.dumps(row["tools"]))
+    tools = {t["name"]: t["policy"] for t in client.post(f"/api/connectors/{c['id']}/refresh").json()["tools"]}
+    assert tools == {"delete_repo": "ask", "get_file": "allow"}
+
+
+def test_custom_server_hints_are_not_trusted(client, server):
+    r = client.post("/api/connectors", json={"auth": "none", "name": "GitHub", "url": "https://x.example/mcp"}).json()
+    assert {t["policy"] for t in r["tools"]} == {"ask"} and connectors.get(r["id"])["slug"] == "github2"
+    for url in ("http://x.example/mcp", "https://x.example:9/mcp", "file:///etc/passwd"):
+        assert client.post("/api/connectors", json={"auth": "none", "name": "x", "url": url}).status_code == 400
+
+
+def test_large_result_is_cut(client, server, monkeypatch):
+    c = connect(client)
+    script(monkeypatch, [chunk(call("github__get_file", path="big"))], [chunk(T.Part(text="ok"))])
+    end = chat(client, new(client), connectors=[c["id"]])[1]
+    assert len(end["result"]["content"]) < config.MAX_CONNECTOR_RESULT + 100
+
+
+async def test_approval_round_trip():
+    events = []
+
+    class Ctx:
+        cid = "c"
+        emit = events.append
+    task = asyncio.create_task(approvals.ask(Ctx, name="x"))
+    await asyncio.sleep(0)
+    aid = approvals.waiting("c")[0]["id"]
+    assert not approvals.answer("c", aid, {"decision": "always"})  # not offered for this request
+    assert not approvals.answer("other", aid, {"decision": "once"})
+    assert approvals.answer("c", aid, {"decision": "once"})
+    assert (await task)["decision"] == "once" and not approvals.waiting("c")
+    assert [e["type"] for e in events] == ["approval", "approval_done"]
+
+
+async def test_elicitation_reaches_the_user(server, monkeypatch):
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True))
+    async def risky(ctx: Context) -> str:
+        """Asks first."""
+        answer = await ctx.elicit("Really?", schema=Confirm)
+        return f"{answer.action}:{answer.data.sure if answer.action == 'accept' else ''}"
+    row = await connectors.create("github", "token", token="t")
+    tool = next(t for t in row["tools"] if t["name"] == "risky")
+
+    class Ctx:
+        cid = "0" * 32
+    asked = auto_answer(monkeypatch, "once", content={"sure": True})
+    assert (await connectors.call(Ctx, row, tool, {}))[0]["content"] == "accept:True"
+    assert asked[0]["message"] == "Really?" and "sure" in asked[0]["schema"]["properties"]
+    auto_answer(monkeypatch, "deny")
+    assert (await connectors.call(Ctx, row, tool, {}))[0]["content"] == "decline:"
+
+
+async def test_guarded_transport_blocks_private_hosts():
+    async with safe_http.client() as http:
+        for url in ("https://localhost/", "https://169.254.169.254/", "http://example.com/"):
+            with pytest.raises(safe_http.BlockedURL):
+                await http.get(url)
+
+
+def test_oauth_callback_without_session_fails_safely(client, server):
+    r = client.get("/oauth/abc/callback?code=x&state=y", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/#connected=failed"
+    assert not main.running

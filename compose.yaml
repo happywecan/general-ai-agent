@@ -6,6 +6,7 @@ services:
     env_file: .env
     environment:
       SANDBOX_URL: http://runner:9000
+      PUBLIC_URL: http://localhost:${PORT:-8000}
       TZ: ${TZ:-Asia/Taipei}
     ports: ["127.0.0.1:${PORT:-8000}:8000"]   # this machine only: there is no login yet
     volumes: ["agent-data:/data"]

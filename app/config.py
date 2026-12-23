@@ -7,6 +7,8 @@ ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip()  # encrypts connector credentials at rest
+PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").rstrip("/")  # OAuth redirects come back here
 DATA_DIR = Path(os.getenv("DATA_DIR", ROOT / "data"))
 FILES_DIR = DATA_DIR / "files"
 DB_PATH = DATA_DIR / "agent.db"
@@ -38,4 +40,7 @@ SANDBOX_IMAGE = "general-ai-agent-sandbox"
 SANDBOX_TIMEOUT = 30
 SANDBOX_URL = os.getenv("SANDBOX_URL", "")  # set by compose; empty = call the local Docker CLI
 HTTP_CACHE_TTL = 300      # seconds an HTTP plugin response is reused
+APPROVAL_TIMEOUT = 600    # seconds to wait for the user's decision
+MAX_CONNECTOR_TOOLS = 100
+MAX_CONNECTOR_RESULT = 40_000  # characters
 ALLOWED_HOSTS = ["127.0.0.1", "localhost"]

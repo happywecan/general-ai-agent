@@ -1,4 +1,4 @@
-"""HTTP GET for plugins, guarded against SSRF: https only, public IPs only, no redirects,
+"""Outbound HTTP for plugins and connectors, guarded against SSRF: https only, public IPs only,
 and the connection is pinned to the IP we checked (prevents DNS rebinding)."""
 import asyncio
 import ipaddress
@@ -6,7 +6,7 @@ import socket
 import time
 from urllib.parse import quote, urlsplit
 
-import httpx
+import httpx2
 
 from . import config
 
@@ -73,13 +73,25 @@ async def get(url: str) -> dict:
     return result
 
 
+class GuardedTransport(httpx2.AsyncHTTPTransport):
+    """Checks every request, including redirects and OAuth discovery, whose URLs a remote server chooses."""
+
+    async def handle_async_request(self, request):
+        host = check_url(str(request.url)).hostname
+        pinned = httpx2.Request(request.method, request.url.copy_with(host=await resolve(host)),
+                                headers=request.headers, stream=request.stream,
+                                extensions={**request.extensions, "sni_hostname": host})
+        return await super().handle_async_request(pinned)
+
+
+def client(**kw) -> httpx2.AsyncClient:
+    kw.setdefault("timeout", 20)
+    return httpx2.AsyncClient(transport=GuardedTransport(), trust_env=False, **kw)
+
+
 async def _fetch(url: str) -> dict:
-    u = check_url(url)
-    ip = await resolve(u.hostname)
-    target = httpx.URL(url).copy_with(host=ip)
-    async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
-        async with client.stream("GET", target, headers={"Host": u.hostname, "User-Agent": "agent-plugin/0.1"},
-                                 extensions={"sni_hostname": u.hostname}) as r:
+    async with client(headers={"User-Agent": "agent-plugin/0.1"}) as http:
+        async with http.stream("GET", url) as r:
             body = bytearray()
             async for chunk in r.aiter_bytes():
                 body += chunk
