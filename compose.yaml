@@ -1,0 +1,56 @@
+name: general-ai-agent
+
+services:
+  web:
+    build: { context: ., target: web }
+    env_file: .env
+    environment:
+      SANDBOX_URL: http://runner:9000
+      TZ: ${TZ:-Asia/Taipei}
+    ports: ["127.0.0.1:${PORT:-8000}:8000"]   # this machine only: there is no login yet
+    volumes: ["agent-data:/data"]
+    networks: [default, internal]
+    depends_on:
+      runner: { condition: service_healthy }
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 10s
+      start_period: 15s
+      start_interval: 1s
+
+  # The only service that can reach the Docker socket (= root on the host). It has one job,
+  # accepts only code + files, never image names or flags, and is not reachable from outside.
+  runner:
+    build: { context: ., target: runner }
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+    networks: [internal]
+    depends_on:
+      sandbox-image: { condition: service_completed_successfully }
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9000/health')"]
+      interval: 10s
+      start_period: 15s
+      start_interval: 1s
+
+  # Builds the image each code run uses, then exits.
+  sandbox-image:
+    build: ./sandbox
+    image: general-ai-agent-sandbox
+    entrypoint: ["true"]
+    network_mode: none
+
+networks:
+  internal: { internal: true }
+
+volumes:
+  agent-data:

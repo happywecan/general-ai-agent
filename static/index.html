@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>General AI Agent</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="icon.svg">
+</head>
+<body>
+<aside id="sidebar">
+  <button id="new" class="primary">＋ 新對話</button>
+  <nav id="conversations" aria-label="歷史對話"></nav>
+  <button id="open-ext">技能與外掛 <span id="draft-count" class="badge" hidden></span></button>
+  <button id="open-mem">記憶</button>
+</aside>
+<main>
+  <header>
+    <button id="menu" aria-label="開關側欄">☰</button>
+    <label>模型 <select id="model"></select></label>
+    <label>思考程度 <select id="level"></select></label>
+    <span id="status" role="status"></span>
+  </header>
+  <section id="messages" aria-live="polite"></section>
+  <form id="composer">
+    <div id="attachments"></div>
+    <div class="row">
+      <button type="button" id="attach" aria-label="上傳檔案">📎</button>
+      <input type="file" id="file" multiple hidden>
+      <textarea id="input" rows="1" placeholder="輸入訊息，Shift+Enter 換行" aria-label="訊息"></textarea>
+      <button id="send" class="primary">送出</button>
+    </div>
+  </form>
+</main>
+<dialog id="dialog"><div class="dialog-head"><h2 id="dialog-title"></h2><button id="dialog-close" aria-label="關閉">✕</button></div><div id="dialog-body"></div></dialog>
+<script src="vendor/marked.umd.js"></script>
+<script src="vendor/purify.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
