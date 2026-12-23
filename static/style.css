@@ -154,3 +154,11 @@ button.row { width:100%; text-align:left; } button.row:hover { background:var(--
   .bar select#model { max-width:118px; }
   #messages, #composer { padding-inline:12px; }
 }
+
+.cite { font-size:11px; line-height:16px; padding:0 5px; margin:0 1px; border-radius:5px; background:var(--accent-bg); color:var(--accent); text-decoration:none; display:inline-block; vertical-align:2px; max-width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.cite:hover { background:var(--accent); color:var(--bg); }
+.sources { display:grid; gap:4px; font-size:14px; }
+.sources a, .sources button { text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--accent); text-decoration:none; padding:0; }
+#source { width:min(640px,92vw); height:auto; max-height:80dvh; }
+#source-text { white-space:pre-wrap; margin-top:12px; }
+.usage a { margin-left:8px; }

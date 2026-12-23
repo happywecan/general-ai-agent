@@ -88,7 +88,7 @@ def test_step_limit_and_errors(client, monkeypatch):
     assert sum(e["type"] == "tool_end" and not e["ok"] for e in events) == config.MAX_STEPS
     assert "上限" in events[-3]["text"]
 
-    monkeypatch.setattr(config, "GEMINI_API_KEY", "SECRET")
+    monkeypatch.setattr(config, "SECRETS", ["SECRET"])
 
     async def boom(*_):
         raise RuntimeError("bad SECRET")
@@ -96,7 +96,7 @@ def test_step_limit_and_errors(client, monkeypatch):
     monkeypatch.setattr(llm, "stream", boom)
     cid = new(client)
     events = chat(client, cid)
-    assert events[0] == {"type": "error", "message": "RuntimeError: bad ***"}
+    assert events[0]["type"] == "error" and events[0]["message"] == "RuntimeError: bad ***"
     assert client.get(f"/api/conversations/{cid}").json()["running"] is False
 
 
@@ -112,11 +112,11 @@ def test_extension_needs_human_approval(client, monkeypatch):
     assert not any("approve" in n or "enable" in n for n in tools.BUILTIN)
 
 
-async def test_draft_and_disabled_plugins_cannot_run():
+async def test_draft_and_disabled_plugins_cannot_run(data):
     e, _ = await extensions.propose_plugin("0" * 32, "weather", "Gets weather", "http", SCHEMA,
                                            "https://example.com/{city}", '{"city": "x"}')
     for status in ("draft", "disabled"):
-        db.run("UPDATE extensions SET status=? WHERE id=?", status, e["id"])
+        db.run("UPDATE extensions SET status=%s WHERE id=%s", status, e["id"])
         result, _ = await tools.execute(agent.Context("0" * 32), "plugin_weather", {"city": "x"})
         assert "not enabled" in result["error"]
 
@@ -124,7 +124,7 @@ async def test_draft_and_disabled_plugins_cannot_run():
 @pytest.mark.parametrize("url", [
     "http://example.com/{city}", "https://{city}/x", "https://{city}.example.com/", "https://u:p@example.com/{city}",
     "https://example.com:8443/{city}", "https://example.com/{other}", "file:///etc/{city}"])
-async def test_bad_http_plugins(url):
+async def test_bad_http_plugins(data, url):
     with pytest.raises(ValueError):
         await extensions.propose_plugin("0" * 32, "bad_one", "Bad plugin", "http", SCHEMA, url, '{"city": "x"}')
 

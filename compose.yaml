@@ -1,57 +1,109 @@
 name: general-ai-agent
 
+x-defaults: &defaults
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+
+x-hardened: &hardened
+  <<: *defaults
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+
+x-telemetry: &telemetry
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://observability:4318
+  APP_VERSION: ${TAG:-dev}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
 services:
   web:
+    <<: *hardened
     build: { context: ., target: web }
     env_file: .env
     environment:
+      <<: *telemetry
+      DATABASE_URL: postgresql://agent:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/agent
       SANDBOX_URL: http://runner:9000
       PUBLIC_URL: http://localhost:${PORT:-8000}
+      GRAFANA_URL: http://localhost:${GRAFANA_PORT:-3000}
+      TRACE_CONTENT: ${TRACE_CONTENT:-false}
       TZ: ${TZ:-Asia/Taipei}
     ports: ["127.0.0.1:${PORT:-8000}:8000"]   # this machine only: there is no login yet
     volumes: ["agent-data:/data"]
-    networks: [default, internal]
+    networks: [default, data, sandbox, telemetry]
     depends_on:
+      db: { condition: service_healthy }
       runner: { condition: service_healthy }
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/health')"]
       interval: 10s
-      start_period: 15s
+      start_period: 30s
+      start_interval: 1s
+
+  db:
+    <<: *defaults
+    image: pgvector/pgvector:1.0.0-pg18
+    environment:
+      POSTGRES_USER: agent
+      POSTGRES_DB: agent
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes: ["db-data:/var/lib/postgresql"]   # PostgreSQL 18 keeps its data one level above .../data
+    networks: [data]
+    shm_size: 128m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent -d agent -h 127.0.0.1"]
+      interval: 10s
+      start_period: 30s
       start_interval: 1s
 
   # The only service that can reach the Docker socket (= root on the host). It has one job,
   # accepts only code + files, never image names or flags, and is not reachable from outside.
   runner:
+    <<: *hardened
     build: { context: ., target: runner }
+    environment:
+      <<: *telemetry
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-general-ai-agent-sandbox}
     volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
-    networks: [internal]
+    networks: [sandbox, telemetry]
     depends_on:
       sandbox-image: { condition: service_completed_successfully }
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9000/health')"]
       interval: 10s
       start_period: 15s
       start_interval: 1s
 
-  # Builds the image each code run uses, then exits.
+  # Builds (or pulls) the image each code run uses, then exits.
   sandbox-image:
     build: ./sandbox
-    image: general-ai-agent-sandbox
+    image: ${SANDBOX_IMAGE:-general-ai-agent-sandbox}
     entrypoint: ["true"]
     network_mode: none
 
+  # Grafana + Tempo (traces) + Loki (logs) + Prometheus (metrics). Meant for development; in
+  # production point OTEL_EXPORTER_OTLP_ENDPOINT at your company's backend and drop this service.
+  observability:
+    <<: *defaults
+    image: grafana/otel-lgtm:0.44.0
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3000}:3000"]
+    environment:
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /otel-lgtm/grafana/conf/provisioning/dashboards/custom/agent.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - observability-data:/data
+      - ./observability/agent.json:/otel-lgtm/grafana/conf/provisioning/dashboards/custom/agent.json:ro
+      - ./observability/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/custom.yaml:ro
+    networks: [default, telemetry]
+    mem_limit: 1500m
+
 networks:
-  internal: { internal: true }
+  data: { internal: true }
+  sandbox: { internal: true }
+  telemetry: { internal: true }
 
 volumes:
   agent-data:
+  db-data:
+  observability-data:

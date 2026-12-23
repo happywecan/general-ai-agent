@@ -66,7 +66,7 @@ def check_template(url, schema):
 async def propose_plugin(cid, name, description, runtime, parameters_json, source, test_args_json):
     """Validates and test-runs a plugin before a human is asked to approve it."""
     _common(name, description)
-    if db.one("SELECT 1 FROM extensions WHERE name=?", name):
+    if db.one("SELECT 1 FROM extensions WHERE name=%s", name):
         raise ValueError(f"name '{name}' already exists; pick another name")
     if not source or len(source) > 20_000:
         raise ValueError("source must be 1-20000 characters")

@@ -12,6 +12,12 @@ dependencies = [
     "httpx2>=2.18.1",
     "jsonschema>=4.26.0",
     "mcp>=2.4,<3",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.2",
+    "opentelemetry-instrumentation-fastapi>=0.67b2",
+    "opentelemetry-instrumentation-httpx>=0.67b2",
+    "opentelemetry-instrumentation-psycopg>=0.67b2",
+    "opentelemetry-sdk>=1.46.2",
+    "psycopg[binary,pool]>=3.3.11",
     "python-dotenv>=1.2.4",
     "python-multipart>=0.0.37",
     "uvicorn[standard]>=0.58.0",
@@ -19,6 +25,7 @@ dependencies = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+timeout = 60
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["."]
@@ -27,4 +34,21 @@ pythonpath = ["."]
 dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
+    "pytest-timeout>=2.4.0",
+    "ruff>=0.17.8",
 ]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["static"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "S", "LOG", "T20"]
+ignore = [
+  "E501",
+  "ASYNC109",  # our timeouts are passed on to the sandbox, not awaited here
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "ASYNC"]
+"sandbox/*" = ["S", "T20"]

@@ -1,7 +1,22 @@
 """Built-in tools. Each handler returns (result for the model, extra info for the UI)."""
+import logging
 import time
 
-from . import approvals, config, connectors, db, extensions, files, llm, sandbox
+from . import (
+    approvals,
+    config,
+    connectors,
+    db,
+    extensions,
+    files,
+    knowledge,
+    llm,
+    sandbox,
+    telemetry,
+    web,
+)
+
+log = logging.getLogger(__name__)
 
 
 def obj(required, **props):
@@ -56,7 +71,7 @@ async def save_memory(ctx, text):
 
 
 async def delete_memory(ctx, memory_id):
-    return {"deleted": db.run("DELETE FROM memories WHERE id=?", int(memory_id)) > 0}, {}
+    return {"deleted": db.run("DELETE FROM memories WHERE id=%s", int(memory_id)) > 0}, {}
 
 
 async def load_skill(ctx, name):
@@ -77,7 +92,42 @@ async def create_plugin(ctx, name, description, runtime, parameters_json, source
     return {"status": "waiting for the user's approval in the UI", "test_run": test}, {"extension_id": e["id"]}
 
 
+CITE = ("Put the ref in square brackets right after every claim you take from here, for example [W1] or [K12]. "
+        "Compare dates with the time of the user's message before calling anything current.")
+
+
+async def web_search(ctx, query):
+    if ctx.searches >= config.MAX_SEARCHES_PER_TURN:
+        raise ValueError("search limit for this message reached; answer with what you have")
+    ctx.searches += 1
+    result, queries = await web.search(ctx, query)
+    ctx.seen += "\n" + "\n".join(s["url"] for s in result["sources"])
+    return {"note": CITE, **result}, {"sources": result["sources"], "queries": queries}
+
+
+async def read_url(ctx, url):
+    result = {"note": CITE, **await web.read(ctx, url)}
+    return result, {"sources": result.get("sources", []), "declined": "error" in result}
+
+
+async def search_knowledge(ctx, query):
+    found = await knowledge.search(query)
+    ctx.private = True  # the user's own documents
+    sources = [{"ref": f"K{r['id']}", "title": r["name"], "page": r["page"], "text": r["text"]} for r in found]
+    return {"note": CITE, "results": [{k: v for k, v in s.items() if v is not None} for s in sources]}, \
+           {"sources": sources, "private": True}
+
+
 BUILTIN = {
+    "web_search": (web_search, "Search the web for current or uncertain facts: news, prices, versions, people, events, "
+                   "anything after your training data. Returns a summary with sources marked [W1].",
+                   obj(["query"], query=s("Specific question or keywords, include the date or place if relevant"))),
+    "read_url": (read_url, "Read a web page or online PDF as text. Use it for links the user gives, or to check a "
+                 "search result in full. Use exact URLs from the conversation, do not invent them.",
+                 obj(["url"], url=s("Full https:// address"))),
+    "search_knowledge": (search_knowledge, "Search the user's knowledge base of uploaded documents. Results can be "
+                         "irrelevant: use only passages that really answer the question. Try other words if needed.",
+                         obj(["query"], query=s("What to look for, as a full question"))),
     "run_python": (run_python, "Run Python 3.12 in an isolated sandbox: no internet, 30s, 512MB. numpy, pandas, "
                    "matplotlib, pillow, sympy, openpyxl available; no pip install. All conversation files are in the "
                    "working directory; files written there are saved and shown to the user. State does not persist "
@@ -112,15 +162,35 @@ BUILTIN = {
 }
 
 
-def declarations(enabled, connected):
-    out = [llm.declare(n, d, schema) for n, (_, d, schema) in BUILTIN.items()]
+def declarations(enabled, connected, has_knowledge=False):
+    out = [llm.declare(n, d, schema) for n, (_, d, schema) in BUILTIN.items()
+           if n != "search_knowledge" or has_knowledge]
     out += [llm.declare(extensions.PREFIX + e["name"], e["description"], e["spec"]["parameters"])
             for e in enabled if e["kind"] == "plugin"]
     out += [llm.declare(n, t["description"], t["schema"]) for n, (_, t) in connected.items()]
     return out
 
 
-async def execute(ctx, name, args):
+async def execute(ctx, name, args, call_id=None):
+    """Runs a tool with a span, a log line and a metric."""
+    start = time.monotonic()
+    with telemetry.span(f"execute_tool {name}", gen_ai__operation__name="execute_tool", gen_ai__tool__name=name,
+                        gen_ai__tool__call__id=call_id) as s:
+        telemetry.content(s, "gen_ai.tool.call.arguments", args)
+        result, ui = await _execute(ctx, name, args)
+        telemetry.content(s, "gen_ai.tool.call.result", result)
+        outcome = "ok" if ui["ok"] else "declined" if ui.get("declined") else "error"
+        s.set_attribute("agent.tool.outcome", outcome)
+        if outcome == "error":
+            s.set_status(telemetry.trace.StatusCode.ERROR)
+        seconds = time.monotonic() - start
+        telemetry.tool_duration.record(seconds, {"gen_ai.tool.name": name, "outcome": outcome})
+        log.log(logging.WARNING if outcome == "error" else logging.INFO, "tool_finished", extra={
+            "tool": name, "outcome": outcome, "duration_ms": round(seconds * 1000), "conversation_id": ctx.cid})
+    return result, ui
+
+
+async def _execute(ctx, name, args):
     """Never raises for tool problems: the model gets the error and can correct itself."""
     try:
         if name in BUILTIN:
@@ -129,7 +199,7 @@ async def execute(ctx, name, args):
             result, ui = await fn(ctx, **args)
         elif name.startswith(extensions.PREFIX):
             # Re-read status now: the user may have disabled it mid-conversation.
-            e = db.one("SELECT id FROM extensions WHERE kind='plugin' AND status='enabled' AND name=?",
+            e = db.one("SELECT id FROM extensions WHERE kind='plugin' AND status='enabled' AND name=%s",
                        name.removeprefix(extensions.PREFIX))
             if not e:
                 raise ValueError("plugin is not enabled")
@@ -147,6 +217,7 @@ async def execute(ctx, name, args):
             ctx.private = ctx.private or ui["connector"]["private"]
         else:
             raise ValueError(f"unknown tool {name}")
-        return result, {"ok": True, **ui}
+        return result, {"ok": not ui.get("declined"), **ui}
     except Exception as e:
+        log.info("tool_error", exc_info=True, extra={"tool": name})
         return {"error": f"{type(e).__name__}: {str(e)[:2000]}"}, {"ok": False}

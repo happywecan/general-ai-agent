@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from app import config, extensions, sandbox
+from app import config, extensions, parsing, sandbox
 
 pytestmark = pytest.mark.skipif(
     not shutil.which("docker") or subprocess.run(
@@ -81,3 +81,30 @@ async def test_python_plugin():
     assert '{"sum": 3}' in r["stdout"]
     with pytest.raises(ValueError):
         await extensions.run_plugin("0" * 32, spec, {"a": "x", "b": 2})
+
+
+async def test_parsers():
+    make = """
+from docx import Document
+d = Document(); d.add_paragraph('員工特休 14 天'); t = d.add_table(1, 2); t.cell(0, 0).text = 'A'; t.cell(0, 1).text = 'B'; d.save('a.docx')
+from openpyxl import Workbook
+w = Workbook(); w.active.append(['品名', '價格']); w.active.append(['茶', 30]); w.save('a.xlsx')
+import matplotlib.pyplot as p
+from matplotlib.backends.backend_pdf import PdfPages
+with PdfPages('a.pdf') as f:
+    for n in ('first page', 'second page'):
+        p.figure(); p.text(.1, .5, n); f.savefig()
+"""
+    made = (await sandbox.run_python(make))["files"]
+    docx, xlsx, pdf, big5 = await asyncio.gather(
+        parsing.extract(made["a.docx"], ".docx"), parsing.extract(made["a.xlsx"], ".xlsx"),
+        parsing.extract(made["a.pdf"], ".pdf"), parsing.extract("繁體中文".encode("big5"), ".txt"))
+    assert "員工特休 14 天" in docx[0][1] and "A | B" in docx[0][1]
+    assert "茶 | 30" in xlsx[0][1]
+    assert [p for p, _ in pdf] == [1, 2] and "second" in pdf[1][1]
+    assert big5 == [(None, "繁體中文")]
+    html = b"<html><body><script>bad()</script><article><p>" + b"Hello world text. " * 30 + b"<a href='https://a.example/x'>link</a></p></article></body></html>"
+    page = (await parsing.extract(html, ".html"))[0][1]
+    assert "Hello world" in page and "https://a.example/x" in page and "bad()" not in page
+    with pytest.raises(ValueError):
+        await parsing.extract(b"not a pdf", ".pdf")

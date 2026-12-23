@@ -11,7 +11,15 @@ SECRET_KEY = os.getenv("SECRET_KEY", "").strip()  # encrypts connector credentia
 PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").rstrip("/")  # OAuth redirects come back here
 DATA_DIR = Path(os.getenv("DATA_DIR", ROOT / "data"))
 FILES_DIR = DATA_DIR / "files"
-DB_PATH = DATA_DIR / "agent.db"
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://agent:agent@127.0.0.1:5432/agent")
+
+VERSION = os.getenv("APP_VERSION", "dev")
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+OTEL_ENDPOINT = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+TRACE_CONTENT = os.getenv("TRACE_CONTENT", "").lower() == "true"  # records prompts and tool data
+GRAFANA_URL = os.getenv("GRAFANA_URL", "")
+# Replaced with *** in every log line.
+SECRETS = [s for s in (GEMINI_API_KEY, SECRET_KEY, os.getenv("POSTGRES_PASSWORD", "")) if len(s) >= 8]
 
 # USD per 1M tokens (input, output), checked 2026-12-23. Update when Google changes prices.
 MODELS = {
@@ -29,14 +37,19 @@ MODELS = {
     },
 }
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "gemini-3.1-flash-lite")
+# 3.1 Flash-Lite accepts the search tool but silently answers without searching, so this is separate.
+SEARCH_MODEL = os.getenv("SEARCH_MODEL", "gemini-3.5-flash-lite")
+EMBEDDING_MODEL = "gemini-embedding-2"  # changing it requires re-embedding every document
+EMBEDDING_PRICE = 0.20    # USD per 1M tokens
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gemini-3.1-flash-lite-image")
 
 MAX_STEPS = 10            # model calls per user message
 MAX_HISTORY_TURNS = 30    # user turns re-sent to the model
 HISTORY_DROP = 10         # drop old turns in blocks, so the cached prompt prefix survives most turns
 MAX_IMAGES_PER_TURN = 2   # images cost real money
+MAX_SEARCHES_PER_TURN = 5  # 5,000 free per month on the paid tier, then $14 per 1,000
 MAX_UPLOAD = 8 * 1024 * 1024
-SANDBOX_IMAGE = "general-ai-agent-sandbox"
+SANDBOX_IMAGE = os.getenv("SANDBOX_IMAGE", "general-ai-agent-sandbox")
 SANDBOX_TIMEOUT = 30
 SANDBOX_URL = os.getenv("SANDBOX_URL", "")  # set by compose; empty = call the local Docker CLI
 HTTP_CACHE_TTL = 300      # seconds an HTTP plugin response is reused

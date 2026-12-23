@@ -6,7 +6,7 @@ import uuid
 
 import httpx
 
-from . import config, files
+from . import config, files, telemetry
 
 MAX_OUTPUT = 24 * 1024 * 1024
 MAX_INPUT = 32 * 1024 * 1024
@@ -23,7 +23,7 @@ def docker_args(name: str) -> list[str]:
         "--network", "none",                       # no exfiltration, no LAN access
         "--read-only",                             # immutable root filesystem
         "--tmpfs", "/work:rw,nosuid,nodev,size=64m,mode=1777",
-        "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",  # noqa: S108
         "--user", "65534:65534",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--memory", "512m", "--memory-swap", "512m", "--cpus", "1", "--pids-limit", "128",
@@ -89,6 +89,14 @@ async def _run_remote(code, inputs, timeout) -> dict:
 
 
 async def run_python(code: str, inputs: dict[str, bytes] | None = None,
+                     timeout: int = config.SANDBOX_TIMEOUT) -> dict:
+    with telemetry.span("sandbox", sandbox__input_files=len(inputs or {})) as s:
+        r = await _run_python(code, inputs, timeout)
+        s.set_attributes({"sandbox.exit_code": r["exit_code"], "sandbox.timed_out": r["timed_out"]})
+        return r
+
+
+async def _run_python(code: str, inputs: dict[str, bytes] | None = None,
                      timeout: int = config.SANDBOX_TIMEOUT) -> dict:
     """Returns {exit_code, timed_out, stdout, stderr, files: {name: bytes}, skipped_files}."""
     inputs = inputs or {}

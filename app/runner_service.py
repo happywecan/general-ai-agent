@@ -5,9 +5,10 @@ import base64
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import config, sandbox
+from . import config, sandbox, telemetry
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+telemetry.setup("runner", app)
 
 
 class Job(BaseModel):

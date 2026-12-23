@@ -1,17 +1,37 @@
 import asyncio
 import json
+import logging
 import secrets
+import time
 from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from mcp.client.oauth import OAuthError
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import agent, approvals, config, connectors, db, files, sandbox
+from . import (
+    agent,
+    approvals,
+    config,
+    connectors,
+    db,
+    files,
+    import_sqlite,
+    knowledge,
+    sandbox,
+    telemetry,
+)
+
+log = logging.getLogger(__name__)
 
 running: dict[str, asyncio.Task] = {}
 
@@ -19,10 +39,16 @@ running: dict[str, asyncio.Task] = {}
 @asynccontextmanager
 async def lifespan(_):
     db.init()
+    config.FILES_DIR.mkdir(parents=True, exist_ok=True)
+    import_sqlite.run()
+    ingesting = asyncio.create_task(knowledge.worker())
+    log.info("started", extra={"version": config.VERSION})
     yield
+    ingesting.cancel()
     for task in list(running.values()):
         task.cancel()
-    await asyncio.gather(*running.values(), return_exceptions=True)
+    await asyncio.gather(ingesting, *running.values(), return_exceptions=True)
+    db.close()
 
 
 app = FastAPI(title="General AI Agent", lifespan=lifespan)
@@ -37,13 +63,22 @@ async def guard(request: Request, call_next):
     # the browser send state-changing requests to this local server (CSRF).
     if request.method not in ("GET", "HEAD") and request.headers.get("x-agent-ui") != "1":
         return JSONResponse({"detail": "missing X-Agent-UI header"}, 403)
+    start = time.monotonic()
     response = await call_next(request)
+    route = getattr(request.scope.get("route"), "path", "")
+    if route and route != "/api/health":
+        # The route template, not the URL: OAuth callbacks carry codes in their query string.
+        log.log(logging.ERROR if response.status_code >= 500 else logging.INFO, "http_request", extra={
+            "method": request.method, "route": route, "status": response.status_code,
+            "duration_ms": round((time.monotonic() - start) * 1000)})
     response.headers.setdefault("Content-Security-Policy", CSP)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers.setdefault("Cache-Control", "no-cache")
     return response
 
+
+telemetry.setup("web", app)
 
 # Outermost: rejects foreign Host headers (DNS rebinding).
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=config.ALLOWED_HOSTS)
@@ -95,13 +130,14 @@ def conversation(cid):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True}
+    db.one("SELECT 1")
+    return {"ok": True, "version": config.VERSION}
 
 
 @app.get("/api/config")
 async def get_config():
     return {"models": config.MODELS, "default_model": config.DEFAULT_MODEL,
-            "has_key": bool(config.GEMINI_API_KEY), "sandbox": await sandbox.available()}
+            "has_key": bool(config.GEMINI_API_KEY), "grafana": config.GRAFANA_URL, "sandbox": await sandbox.available()}
 
 
 @app.get("/api/conversations")
@@ -123,7 +159,7 @@ def read_conversation(cid: str):
 @app.patch("/api/conversations/{cid}")
 def rename(cid: str, body: TitleIn):
     conversation(cid)
-    db.run("UPDATE conversations SET title=? WHERE id=?", body.title, cid)
+    db.run("UPDATE conversations SET title=%s WHERE id=%s", body.title, cid)
     return conversation(cid)
 
 
@@ -131,7 +167,7 @@ def rename(cid: str, body: TitleIn):
 async def delete_conversation(cid: str):
     conversation(cid)
     await stop(cid)
-    db.run("DELETE FROM conversations WHERE id=?", cid)
+    db.run("DELETE FROM conversations WHERE id=%s", cid)
     files.delete_all(cid)
     return {"ok": True}
 
@@ -196,8 +232,8 @@ async def chat(cid: str, body: ChatIn):
     if cid in running:
         raise HTTPException(409, "這個對話還在回覆中")
 
-    if not db.one("SELECT 1 FROM messages WHERE conversation_id=?", cid) and conv["title"] == "新對話":
-        db.run("UPDATE conversations SET title=? WHERE id=?", (text or attachments[0]).split("\n")[0][:30], cid)
+    if not db.one("SELECT 1 FROM messages WHERE conversation_id=%s", cid) and conv["title"] == "新對話":
+        db.run("UPDATE conversations SET title=%s WHERE id=%s", (text or attachments[0]).split("\n")[0][:30], cid)
     db.add_messages(cid, [("user", agent.user_message(cid, text, attachments),
                            {"blocks": [{"type": "text", "text": text}], "files": attachments})])
     queue: asyncio.Queue = asyncio.Queue()
@@ -301,7 +337,35 @@ def memories():
 
 @app.delete("/api/memories/{mid}")
 def delete_memory(mid: int):
-    return {"ok": db.run("DELETE FROM memories WHERE id=?", mid) > 0}
+    return {"ok": db.run("DELETE FROM memories WHERE id=%s", mid) > 0}
+
+
+# --- knowledge base ------------------------------------------------------
+@app.get("/api/documents")
+def documents():
+    return knowledge.list_documents()
+
+
+@app.post("/api/documents")
+async def add_document(file: UploadFile):
+    data = await file.read(config.MAX_UPLOAD + 1)
+    if len(data) > config.MAX_UPLOAD:
+        raise HTTPException(413, "檔案上限 8 MB")
+    try:
+        return knowledge.add(file.filename or "file", data)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+
+
+@app.post("/api/documents/{did}/retry")
+async def retry_document(did: str):
+    knowledge.retry(did)
+    return {"ok": True}
+
+
+@app.delete("/api/documents/{did}")
+def delete_document(did: str):
+    return {"ok": knowledge.delete(did)}
 
 
 @app.get("/api/extensions")
@@ -311,14 +375,14 @@ def list_extensions():
 
 @app.post("/api/extensions/{eid}/status")
 def set_status(eid: str, body: StatusIn):
-    if not db.run("UPDATE extensions SET status=? WHERE id=?", body.status, eid):
+    if not db.run("UPDATE extensions SET status=%s WHERE id=%s", body.status, eid):
         raise HTTPException(404)
     return db.get_extension(eid)
 
 
 @app.delete("/api/extensions/{eid}")
 def delete_extension(eid: str):
-    return {"ok": db.run("DELETE FROM extensions WHERE id=?", eid) > 0}
+    return {"ok": db.run("DELETE FROM extensions WHERE id=%s", eid) > 0}
 
 
 app.mount("/", StaticFiles(directory=config.ROOT / "static", html=True), name="static")

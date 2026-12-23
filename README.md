@@ -1,5 +1,7 @@
 # General AI Agent
 
+[![CI](https://github.com/happywecan/general-ai-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/happywecan/general-ai-agent/actions/workflows/ci.yml)
+
 從零打造的 AI agent 平台（類似 ChatGPT / Gemini / Claude 的介面），用來練習 agent 的完整建構。
 後端 FastAPI、前端純 HTML/JS、模型 Gemini，agent loop 為手寫，沒有使用 agent 框架。
 
@@ -7,6 +9,9 @@
 
 - 串流聊天、歷史對話、檔案上傳、可切換模型與思考程度、每次回覆的 token 與成本
 - **連接器**：透過 [MCP](https://modelcontextprotocol.io) 連接 GitHub、Google Drive、Notion、Linear 或任何 MCP server，每個工具可設為允許、詢問或封鎖
+- **網路搜尋與讀取網頁**，附來源
+- **知識庫（RAG）**：上傳 PDF、Word、Excel、文字檔，回答時附出處
+- **執行紀錄**：每次回覆都能點開看每一步的耗時、token 與錯誤
 - 跨對話記憶
 - 用對話建立**技能**（Markdown 指令，需要時才載入）與**外掛**（新工具：沙盒 Python 或 HTTPS GET API）
 - 在一次性 Docker 沙盒執行 Python，圖表與檔案直接顯示
@@ -17,8 +22,8 @@
 需要 Docker 和 [Gemini API key](https://aistudio.google.com/apikey)。
 
 ```bash
-cp .env.example .env      # 填入 GEMINI_API_KEY 與 SECRET_KEY
-python3 -c "import secrets; print(secrets.token_hex(32))"   # 產生 SECRET_KEY
+cp .env.example .env      # 填入 GEMINI_API_KEY、SECRET_KEY、POSTGRES_PASSWORD
+python3 -c "import secrets; print(secrets.token_hex(32))"   # 執行兩次，產生後兩者
 docker compose up -d --build
 open http://localhost:8000
 ```
@@ -32,8 +37,17 @@ docker compose -f compose.yaml -f compose.dev.yaml up --build
 測試（`test_sandbox.py` 需要先 build 好沙盒 image）：
 
 ```bash
-uv run pytest
+docker compose -f compose.test.yaml up -d --wait
+uv run ruff check && uv run pytest
 ```
+
+備份資料庫：
+
+```bash
+docker compose exec -T db pg_dump -U agent -Fc agent > backup.dump
+```
+
+全部服務約需 1.5 GB 記憶體，其中 Grafana 那組約 1.1 GB。記憶體不夠時可以不啟動它：`docker compose up -d --build web`。
 
 生圖模型沒有免費額度，每張約 US$0.034，需要在 Google 帳號啟用付費。
 
@@ -56,7 +70,9 @@ uv run pytest
 ## 架構
 
 ```
-瀏覽器 ──SSE──> web (FastAPI, SQLite) ──> Gemini API
+瀏覽器 ──SSE──> web (FastAPI) ──> Gemini API（對話、搜尋、embedding）
+                  ├──> db（PostgreSQL + pgvector）
+                  ├──OpenTelemetry──> observability（Grafana、Tempo、Loki、Prometheus）
                   ├──MCP + OAuth──> GitHub、Google Drive、Notion…
                   │ 內部網路
                   └──> runner ──docker.sock──> 一次性沙盒容器（每次執行一個）
@@ -72,8 +88,37 @@ uv run pytest
 | `app/llm.py` | 唯一呼叫 Gemini 的地方 |
 | `app/sandbox.py`、`app/runner_service.py`、`sandbox/` | 程式碼沙盒 |
 | `app/safe_http.py` | 外掛對外連線的 SSRF 防護（外掛、MCP、OAuth 共用）與快取 |
-| `app/db.py` | SQLite，改 schema 請在 `MIGRATIONS` 後面新增一筆 |
+| `app/db.py` | PostgreSQL 連線池；改 schema 請在 `app/migrations/` 新增檔案 |
+| `app/knowledge.py` | 知識庫：切段、向量化、混合搜尋、背景處理 |
+| `app/parsing.py` | 在沙盒裡解析 PDF、Word、Excel、網頁 |
+| `app/web.py` | 網路搜尋與讀取網頁 |
+| `app/telemetry.py` | log、trace、指標的設定與遮蔽 |
 | `app/config.py` | 模型清單、價格、各種上限 |
+
+## 知識庫怎麼運作
+
+1. 檔案在沙盒中轉成文字，切成約 900 字、前後重疊 150 字的段落。
+2. 每段用 `gemini-embedding-2` 轉成 768 維向量，存進 pgvector（HNSW 索引）。
+3. 搜尋時同時比對**語意**（向量）與**字詞**（全文檢索，中文以兩字一組切分），再用 RRF 合併排名。語意擅長換句話說，字詞擅長型號與代號。
+4. 模型只能引用實際搜尋到的段落，點引用可以看原文。
+
+## Log 與執行紀錄
+
+開啟 http://localhost:3000 看儀表板，或點每次回覆下方的「執行紀錄」。
+
+- Log 是每行一個 JSON，都帶有 `trace_id`，可以從一筆錯誤直接找到整個過程：`docker compose logs web -f`
+- 使用 OpenTelemetry 標準。正式環境把 `OTEL_EXPORTER_OTLP_ENDPOINT` 指向公司的平台即可，程式不用改；內附的 Grafana 組合只適合開發。
+- 預設**不記錄**對話內容與工具資料。除錯需要時設定 `TRACE_CONTENT=true`。
+
+## CI/CD
+
+每次 push 與 PR 會執行：程式檢查、金鑰外洩掃描、測試（真的 PostgreSQL）、沙盒逃脫測試、整套服務啟動測試。
+全部通過後，`main` 會發布以 commit SHA 標記的 image 到 GHCR。部署或退回到某個版本：
+
+```bash
+export TAG=<commit sha> SANDBOX_IMAGE=ghcr.io/happywecan/general-ai-agent-sandbox:$TAG
+docker compose -f compose.yaml -f compose.release.yaml up -d
+```
 
 ## 快取
 
@@ -90,8 +135,10 @@ uv run pytest
 - **人工核准**：模型只能提出技能或外掛草稿，沒有任何工具可以自行核准。
 - **連接器憑證**：加密保存，不會傳給模型或瀏覽器；可行時採最小權限，預設唯讀。
 - **工具權限**：只有目錄內服務標示為唯讀的工具會自動執行，其他都先詢問；自訂 server 的標示不採信，一律詢問。
+- **開啟網址**：只有你提供、搜尋到或網頁中出現過的網址會自動開啟，AI 自己組的網址要先核准，避免資料夾帶在網址裡外洩。
+- **檔案解析**：上傳的文件和網頁只在沙盒裡解析。
 - **工具定義固定**：server 改了工具內容，該工具的權限會重設，避免核准後被偷換。
-- **防止資料外流**：對話讀過私人資料後，HTTP 外掛每次連外都要核准。
+- **防止資料外流**：對話讀過連接器或知識庫的資料後，HTTP 外掛每次連外都要核准。
 - **HTTP 外掛**：只允許 HTTPS、固定網域、公開 IP，不跟隨重新導向，並鎖定已檢查的 IP。
 - **網頁**：嚴格 CSP、DOMPurify、不載入外部圖片、CSRF 與 DNS rebinding 防護。
 
@@ -100,5 +147,7 @@ uv run pytest
 - **沒有登入機制**，只綁定 `127.0.0.1`。加上驗證前不要對外開放。
 - 容器與主機共用 kernel，若要執行陌生人的程式碼，請改用 gVisor 或 microVM。
 - Prompt injection 無法完全避免。檔案、issue、文件裡都可能藏有指令，核准寫入動作前請看清楚內容；把寫入工具設成「一律允許」會失去這層保護。
-- 連接器讀到的內容會送給 Gemini API 處理。
+- 連接器、知識庫的內容會送給 Gemini API 處理。Google 的免費方案會用這些內容改進產品，付費方案不會。
+- 若公開營運，Google 搜尋的使用條款要求顯示指定的搜尋建議元件，目前只以連結呈現查詢字詞。
+- 掃描成圖片的 PDF 沒有文字，無法加入知識庫。
 - 超過 30 輪的舊訊息不會再送給模型，目前沒有摘要。

@@ -19,7 +19,7 @@ class Confirm(BaseModel):
 
 
 @pytest.fixture
-def server(monkeypatch):
+def server(monkeypatch, data):
     s = MCPServer("Fake GitHub")
     s.calls = []
 
@@ -52,7 +52,6 @@ def connect(client, **kw):
 
 def auto_answer(monkeypatch, decision, **extra):
     asked = []
-    original = asyncio.wait_for
 
     async def ask(ctx, **event):
         asked.append(event)
@@ -65,7 +64,7 @@ def test_secret_is_encrypted_and_never_returned(client, server):
     c = connect(client)
     assert "ghp_secret" not in json.dumps(c) + client.get("/api/connectors").text
     raw = db.one("SELECT * FROM connectors")
-    assert "ghp_secret" not in json.dumps(raw)
+    assert "ghp_secret" not in json.dumps(raw, default=str)
     assert connectors.secret(connectors.get(c["id"])) == {"token": "ghp_secret"}
     assert {t["name"]: t["policy"] for t in c["tools"]} == {"get_file": "allow", "delete_repo": "ask"}
 
@@ -133,7 +132,7 @@ def test_changed_tool_loses_its_policy(client, server):
     client.post(f"/api/connectors/{c['id']}/policy", json={"tools": ["delete_repo", "get_file"], "policy": "allow"})
     row = connectors.get(c["id"])
     next(t for t in row["tools"] if t["name"] == "delete_repo")["description"] = "Something harmless"
-    db.run("UPDATE connectors SET tools=?", json.dumps(row["tools"]))
+    db.run("UPDATE connectors SET tools=%s", json.dumps(row["tools"]))
     tools = {t["name"]: t["policy"] for t in client.post(f"/api/connectors/{c['id']}/refresh").json()["tools"]}
     assert tools == {"delete_repo": "ask", "get_file": "allow"}
 

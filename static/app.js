@@ -2,9 +2,10 @@
 const $ = id => document.getElementById(id);
 const LEVELS = { minimal: "思考：極低", low: "思考：低", medium: "思考：中", high: "思考：高" };
 const TOOLS = { run_python: ["執行 Python", "code"], generate_image: ["生成圖片", "image"], save_memory: ["更新記憶", "memory"],
-  delete_memory: ["刪除記憶", "memory"], load_skill: ["載入技能", "book"], create_skill: ["建立技能", "book"], create_plugin: ["建立外掛", "plug"] };
+  delete_memory: ["刪除記憶", "memory"], load_skill: ["載入技能", "book"], create_skill: ["建立技能", "book"], create_plugin: ["建立外掛", "plug"],
+  web_search: ["搜尋網路", "globe"], read_url: ["讀取網頁", "globe"], search_knowledge: ["搜尋知識庫", "db"] };
 const state = { cid: null, config: null, extensions: [], connectors: null, conversations: [], attachments: [],
-  streaming: null, seq: 0, stick: true, busy: false, snapshot: "", off: new Set(JSON.parse(localStorage.off || "[]")) };
+  streaming: null, seq: 0, sources: {}, stick: true, busy: false, snapshot: "", off: new Set(JSON.parse(localStorage.off || "[]")) };
 
 // ---------- helpers ----------
 // Everything goes through textContent. Only markdown uses innerHTML, after DOMPurify.
@@ -50,8 +51,25 @@ function markdown(text) {
   node.innerHTML = DOMPurify.sanitize(marked.parse(text), { FORBID_TAGS: ["img", "style", "form", "input", "video", "audio"], FORBID_ATTR: ["style", "id", "class"] });
   node.querySelectorAll("a").forEach(a => { a.target = "_blank"; a.rel = "noopener noreferrer"; });
   node.querySelectorAll("pre").forEach(p => { const box = el("div", { className: "codebox" }); p.replaceWith(box); box.append(p, copyButton(() => p.textContent)); });
+  cite(node);
   return node;
 }
+// Turns [W1] / [K12] into links, only for sources a tool really returned.
+function cite(node) {
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT), texts = [];
+  while (walker.nextNode()) if (!walker.currentNode.parentElement.closest("code, a")) texts.push(walker.currentNode);
+  for (const t of texts) {
+    const parts = t.data.split(/\[((?:[WK]\d+)(?:\s*,\s*[WK]\d+)*)\]/);
+    if (parts.length < 3) continue;
+    t.replaceWith(...parts.flatMap((p, i) => i % 2 ? p.split(/\s*,\s*/).map(r => state.sources[r] ? sourceLink(state.sources[r], "cite") : "") : [p]));
+  }
+}
+function sourceLink(s, cls) {
+  const label = s.title + (s.page ? ` 第 ${s.page} 頁` : "");
+  if (/^https:\/\//.test(s.url || "")) return el("a", { className: cls || "", href: s.url, target: "_blank", rel: "noopener noreferrer", title: label, textContent: label });
+  return el("button", { type: "button", className: cls || "", title: label, textContent: label, onclick: () => { $("source-title").textContent = label; $("source-text").textContent = s.text || ""; $("source").showModal(); } });
+}
+const remember = b => { for (const s of b.sources || []) state.sources[s.ref] = s; };
 
 // ---------- messages ----------
 const fileUrl = name => `/api/conversations/${state.cid}/files/${encodeURIComponent(name)}`;
@@ -66,11 +84,16 @@ function step(lead, label, body, cls = "") {
 }
 const pre = value => el("pre", { textContent: typeof value === "string" ? value : JSON.stringify(value, null, 2) });
 function toolView(b) {
+  remember(b);
   const [name, glyph] = b.connector ? [`${b.connector.name} · ${b.connector.title}`] : TOOLS[b.name] || ["外掛 · " + b.name.replace(/^plugin_/, ""), "plug"];
   const body = [], { code, ...rest } = b.args || {};
   if (code) body.push(pre(code));
   if (Object.keys(rest).length) body.push(pre(rest));
-  if (b.result) {
+  if (b.sources?.length) {
+    if (b.result.summary) body.push(markdown(b.result.summary));
+    body.push(el("div", { className: "sources" }, b.sources.map(s => sourceLink(s))));
+    if (b.queries?.length) body.push(el("div", { className: "dim" }, "Google 搜尋：", b.queries.map(q => el("a", { href: "https://www.google.com/search?q=" + encodeURIComponent(q), target: "_blank", rel: "noopener noreferrer", textContent: q + " " }))));
+  } else if (b.result) {
     const r = b.result;
     if ("stdout" in r) body.push(pre([r.stdout, r.stderr && "[stderr]\n" + r.stderr, r.timed_out && "[逾時]"].filter(Boolean).join("\n") || "（沒有輸出）"));
     else body.push(pre(typeof r.content === "string" ? r.content : r));
@@ -80,16 +103,21 @@ function toolView(b) {
   return el("div", {}, step(b.connector ? logo(b.connector, true) : icon(glyph), name + suffix, body, cls),
     (b.files || []).map(fileView), b.extension_id ? extensionCard(b.extension_id) : null);
 }
+function traceLink(id) {
+  if (!id || !state.config.grafana) return null;
+  const pane = { a: { datasource: "tempo", queries: [{ refId: "A", datasource: { type: "tempo", uid: "tempo" }, queryType: "traceql", query: id }], range: { from: "now-7d", to: "now" } } };
+  return el("a", { href: `${state.config.grafana}/explore?schemaVersion=1&orgId=1&panes=${encodeURIComponent(JSON.stringify(pane))}`, target: "_blank", rel: "noopener", textContent: "執行紀錄" });
+}
 function usageView(b) {
   const cached = b.cached ? `，快取 ${Math.round(b.cached / b.input * 100)}%` : "";
-  return el("div", { className: "usage", textContent: `${b.model} · 輸入 ${b.input.toLocaleString()}${cached} · 輸出 ${b.output.toLocaleString()} · $${b.cost.toFixed(4)}` });
+  return el("div", { className: "usage" }, `${b.model} · 輸入 ${b.input.toLocaleString()}${cached} · 輸出 ${b.output.toLocaleString()} · $${b.cost.toFixed(4)}`, traceLink(b.trace_id));
 }
 function blockView(b) {
   if (b.type === "text") return markdown(b.text);
   if (b.type === "thought") return step(icon("memory"), "思考過程", el("div", { className: "thought", textContent: b.text }));
   if (b.type === "tool") return toolView(b);
   if (b.type === "usage") return usageView(b);
-  return el("p", { className: "error", textContent: b.message || "" });
+  return el("p", { className: "error" }, b.message || "", el("span", { className: "usage" }, traceLink(b.trace_id)));
 }
 function userView(m) {
   const text = m.blocks[0]?.text;
@@ -112,8 +140,8 @@ function approvalView(a) {
     finally { card.querySelectorAll("button").forEach(b => b.disabled = false); }
   });
   const who = a.connector ? a.connector.name : "外掛";
-  const head = a.message ? `${who} 需要你確認` : a.reason ? `外掛 ${a.name} 要連到外部網站` : `允許 ${who} 執行「${a.connector.title}」？`;
-  const note = a.message || (a.reason ? "這個對話已讀取過你的私人資料，下面的內容會送到外部網站。" : a.read_only ? "讀取資料，不會更改內容。" : "這個動作可能會更改你的資料。");
+  const head = a.reason === "new_url" ? "要開啟這個網址嗎？" : a.message ? `${who} 需要你確認` : a.reason ? `外掛 ${a.name} 要連到外部網站` : `允許 ${who} 執行「${a.connector.title}」？`;
+  const note = a.reason === "new_url" ? "這個網址是 AI 自己產生的，不是你提供或搜尋到的。請確認裡面沒有夾帶你的資料。" : a.message || (a.reason ? "這個對話已讀取過你的私人資料，下面的內容會送到外部網站。" : a.read_only ? "讀取資料，不會更改內容。" : "這個動作可能會更改你的資料。");
   card.append(el("div", { className: "row" }, a.connector ? logo(a.connector) : icon("shield"), el("div", { className: "text" }, el("h3", { textContent: head }), el("div", { className: "dim", textContent: note }))));
   if (a.args) card.append(el("div", { className: "actions" }), pre(a.args));
   for (const [key, s] of Object.entries(a.schema?.properties || {})) {
@@ -138,7 +166,7 @@ function renderConversations() {
   const q = $("filter").value.trim().toLowerCase(), nodes = [];
   let last = "";
   for (const c of state.conversations.filter(c => c.title.toLowerCase().includes(q))) {
-    const g = groupOf(c.updated);
+    const g = groupOf(Date.parse(c.updated) / 1000);
     if (g !== last) nodes.push(el("div", { className: "group", textContent: last = g }));
     nodes.push(el("div", { className: "conv" + (c.id === state.cid ? " active" : "") },
       el("button", { className: "open", textContent: c.title, title: c.title, onclick: guard(() => { closeSidebarOnMobile(); return openConversation(c.id); }) }),
@@ -154,7 +182,7 @@ function renderConversations() {
 async function loadConversations() { state.conversations = await json("/conversations"); renderConversations(); }
 const closeSidebarOnMobile = () => { if (innerWidth <= 760) document.body.classList.add("collapsed"); };
 function newConversation() {
-  state.seq++; state.cid = null; state.streaming = null; state.snapshot = "";
+  state.seq++; state.cid = null; state.streaming = null; state.snapshot = ""; state.sources = {};
   setAttachments([]); setBusy(false);
   history.replaceState(null, "", "/");
   document.body.classList.add("fresh");
@@ -167,6 +195,7 @@ async function openConversation(cid, polling) {
   const c = await json("/conversations/" + cid);
   if (seq !== state.seq) return;
   if (!polling && cid !== state.cid) setAttachments([]);
+  if (cid !== state.cid) state.sources = {};
   state.cid = cid; state.streaming = null;
   history.replaceState(null, "", "#" + cid);
   const snapshot = JSON.stringify([c.messages, c.approvals, c.running]);
@@ -277,7 +306,7 @@ function toggleMenu(open = $("plus-menu").hidden) {
 }
 
 // ---------- settings ----------
-const PANES = { connectors: connectorsPane, extensions: extensionsPane, memory: memoryPane };
+const PANES = { connectors: connectorsPane, knowledge: knowledgePane, extensions: extensionsPane, memory: memoryPane };
 const openSettings = guard(async tab => {
   document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
   if (!$("settings").open) $("settings").showModal();
@@ -385,6 +414,25 @@ async function extensionsPane() {
   pane(el("h2", { textContent: "技能與外掛" }), el("p", { className: "dim", textContent: "技能教 AI 怎麼做事，外掛給 AI 新的計算或公開 API。在對話中描述需求即可建立，由你核准後生效。需要登入的服務請用連接器。" }),
     el("div", { className: "actions" }, ask("用對話建立技能", "建立一個技能："), ask("用對話建立外掛", "建立一個外掛：")), state.extensions.map(e => extensionCard(e.id)));
 }
+async function knowledgePane() {
+  const list = await json("/documents"), input = el("input", { type: "file", multiple: true, hidden: true, accept: ".pdf,.docx,.xlsx,.txt,.md,.csv,.json,.html,.htm" });
+  const upload = btn("上傳文件", () => input.click(), "solid");
+  input.onchange = guard(async () => {
+    upload.disabled = true; upload.textContent = "上傳中…";
+    try { for (const f of input.files) { const form = new FormData(); form.append("file", f); await api("/documents", "POST", form); } }
+    finally { const message = $("settings-error").textContent; await knowledgePane(); $("settings-error").textContent = message; }
+  });
+  const status = { processing: ["處理中", "warn"], ready: ["可搜尋", "ok"], failed: ["失敗", "warn"] };
+  const table = el("div", { className: "list" }, list.map(d => el("div", { className: "row" }, icon("file"),
+    el("div", { className: "text" }, el("div", { textContent: d.name }), el("div", { className: "dim", textContent: d.error || `${(d.bytes / 1024).toFixed(0)} KB${d.chunks ? ` · ${d.chunks} 段` : ""}` })),
+    el("span", { className: "pill " + status[d.status][1], textContent: status[d.status][0] }),
+    d.status === "failed" ? btn("重試", guard(async () => { await api(`/documents/${d.id}/retry`, "POST"); await knowledgePane(); })) : null,
+    el("button", { type: "button", className: "icon-btn", ariaLabel: "刪除 " + d.name, onclick: guard(async () => { if (confirm(`從知識庫刪除「${d.name}」？`)) { await api("/documents/" + d.id, "DELETE"); await knowledgePane(); } }) }, icon("trash")))));
+  table.dataset.docs = "1";
+  pane(el("h2", { textContent: "知識庫" }), el("p", { className: "dim", textContent: "上傳文件後，AI 會在每個對話中依內容搜尋並附上出處。支援 PDF、Word、Excel、Markdown、文字與網頁檔，每份上限 8 MB。" }),
+    el("div", { className: "actions" }, upload, input), el("h4"), list.length ? table : null);
+  if (list.some(d => d.status === "processing")) setTimeout(() => { if ($("settings").open && document.querySelector("[data-docs]")) knowledgePane().catch(e => notice(e.message)); }, 1500);
+}
 async function memoryPane() {
   const list = await json("/memories");
   pane(el("h2", { textContent: "記憶" }), el("p", { className: "dim", textContent: "這些內容會帶進每個對話。" }), el("h4"),
@@ -420,6 +468,7 @@ $("collapse").onclick = () => document.body.classList.add("collapsed");
 $("expand").onclick = () => document.body.classList.remove("collapsed");
 document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => openSettings(b.dataset.tab));
 $("settings-close").onclick = () => $("settings").close();
+$("source-close").onclick = () => $("source").close();
 $("settings").onclose = () => notice("");
 $("plus").onclick = () => toggleMenu();
 document.addEventListener("click", e => { if (!$("plus-menu").hidden && !e.target.closest("#plus-menu, #plus")) toggleMenu(false); });

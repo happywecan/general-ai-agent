@@ -1,0 +1,7 @@
+# Runs the images CI published instead of building. Roll back by using an older TAG.
+#   export TAG=<commit sha> SANDBOX_IMAGE=ghcr.io/happywecan/general-ai-agent-sandbox:$TAG
+#   docker compose -f compose.yaml -f compose.release.yaml up -d
+services:
+  web: { image: "ghcr.io/happywecan/general-ai-agent-web:${TAG:?}", build: !reset null }
+  runner: { image: "ghcr.io/happywecan/general-ai-agent-runner:${TAG:?}", build: !reset null }
+  sandbox-image: { build: !reset null }

@@ -9,19 +9,28 @@
 import base64
 import hashlib
 import json
+import logging
 import re
-import time
 import uuid
 
 import httpx2
 from cryptography.fernet import Fernet
 from mcp import Client
-from mcp.client.oauth import BearerAuth, FileOAuthStore, OAuthApp, OAuthError, RegisteredClient, ServerSettings, issuer_hash
+from mcp.client.oauth import (
+    BearerAuth,
+    FileOAuthStore,
+    OAuthApp,
+    OAuthError,
+    RegisteredClient,
+    ServerSettings,
+    issuer_hash,
+)
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import ElicitationCapability, ElicitResult, FormElicitationCapability
 
 from . import approvals, config, db, files, safe_http
 
+log = logging.getLogger(__name__)
 USER = "local"  # single-user app; becomes the real user id once there is a login
 DRIVE = "https://www.googleapis.com/auth/drive"
 CATALOG = {
@@ -77,18 +86,12 @@ def _fernet():
     return Fernet(base64.urlsafe_b64encode(hashlib.sha256(b"connector-secrets" + config.SECRET_KEY.encode()).digest()))
 
 
-def _load(row):
-    if row:
-        row["tools"], row["policies"] = json.loads(row["tools"]), json.loads(row["policies"])
-    return row
-
-
 def get(cid):
-    return _load(db.one("SELECT * FROM connectors WHERE id=?", cid))
+    return db.one("SELECT * FROM connectors WHERE id=%s", cid)
 
 
 def rows():
-    return [_load(r) for r in db.rows("SELECT * FROM connectors ORDER BY slug")]
+    return db.rows("SELECT * FROM connectors ORDER BY slug")
 
 
 def secret(row) -> dict:
@@ -123,7 +126,7 @@ async def public_view(row) -> dict:
 
 # --- auth ----------------------------------------------------------------
 async def _settings(ctx):
-    row = db.one("SELECT * FROM connectors WHERE url=?", ctx.server_url)
+    row = db.one("SELECT * FROM connectors WHERE url=%s", ctx.server_url)
     if not row or row["auth"] != "oauth":
         return None
     e, s = entry(row), secret(row)
@@ -233,8 +236,8 @@ async def refresh(row) -> dict:
                       "read_only": bool(t.annotations and t.annotations.read_only_hint)})
     policies = {t["name"]: row["policies"][t["name"]] for t in tools
                 if t["name"] in row["policies"] and old.get(t["name"]) == t}
-    db.run("UPDATE connectors SET tools=?, policies=? WHERE id=?", json.dumps(tools, ensure_ascii=False),
-           json.dumps(policies), row["id"])
+    db.run("UPDATE connectors SET tools=%s, policies=%s WHERE id=%s", db.dumps(tools),
+           db.dumps(policies), row["id"])
     return get(row["id"])
 
 
@@ -264,7 +267,7 @@ async def create(catalog, auth, access="read", name="", url="", token="", client
         raise ConnectorError("請填寫憑證")
     if auth != "none":
         _fernet()
-    if db.one("SELECT 1 FROM connectors WHERE url=?", url):
+    if db.one("SELECT 1 FROM connectors WHERE url=%s", url):
         raise ConnectorError("已經加入過這個連接器")
     taken = {r["slug"] for r in rows()}
     base = catalog or re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:16] or "mcp"
@@ -273,13 +276,14 @@ async def create(catalog, auth, access="read", name="", url="", token="", client
         n += 1
         slug = f"{base}{n}"
     cid = uuid.uuid4().hex
-    db.run("INSERT INTO connectors VALUES(?,?,?,?,?,?,?,?,?,?,?)", cid, catalog, slug, name, url, auth, access,
-           _fernet().encrypt(json.dumps(data).encode()).decode() if data else "", "[]", "{}", time.time())
+    db.run("INSERT INTO connectors (id, catalog, slug, name, url, auth, access, secret) "
+           "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)", cid, catalog, slug, name, url, auth, access,
+           _fernet().encrypt(json.dumps(data).encode()).decode() if data else "")
     if auth in ("none", "token"):  # verify now; do not keep a connector that never worked
         try:
             await refresh(get(cid))
         except ConnectorError:
-            db.run("DELETE FROM connectors WHERE id=?", cid)
+            db.run("DELETE FROM connectors WHERE id=%s", cid)
             raise
     return get(cid)
 
@@ -289,13 +293,13 @@ async def remove(row):
         try:
             await _auth(row).delete_tokens()  # also revokes them at the provider
         except Exception:
-            pass  # provider unreachable: still remove our copy
-    db.run("DELETE FROM connectors WHERE id=?", row["id"])
+            log.warning("token_revoke_failed", exc_info=True, extra={"connector": row["slug"]})  # still remove our copy
+    db.run("DELETE FROM connectors WHERE id=%s", row["id"])
 
 
 def set_policy(row, names, value):
     known = {t["name"] for t in row["tools"]}
-    db.run("UPDATE connectors SET policies=? WHERE id=?",
+    db.run("UPDATE connectors SET policies=%s WHERE id=%s",
            json.dumps({**row["policies"], **{n: value for n in names if n in known}}), row["id"])
 
 

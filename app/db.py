@@ -1,134 +1,138 @@
-"""SQLite storage. One short-lived connection per call keeps it simple and thread-safe."""
+"""PostgreSQL storage: a connection pool, plain SQL, and numbered migrations in app/migrations."""
+import hashlib
 import json
-import sqlite3
-import time
+import logging
 import uuid
-from contextlib import contextmanager
+from pathlib import Path
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 from . import config
 
-# Append-only. To change the schema add a new script; never edit one that has shipped.
-MIGRATIONS = ["""
-CREATE TABLE IF NOT EXISTS conversations(
-  id TEXT PRIMARY KEY, title TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
--- content = exact Gemini Content JSON (incl. thought signatures), ui = what the browser renders
-CREATE TABLE IF NOT EXISTS messages(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-  role TEXT NOT NULL, content TEXT NOT NULL, ui TEXT NOT NULL, created REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_messages ON messages(conversation_id, id);
-CREATE TABLE IF NOT EXISTS memories(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL UNIQUE, created REAL NOT NULL);
--- kind: skill | plugin.  status: draft (needs human approval) | enabled | disabled
-CREATE TABLE IF NOT EXISTS extensions(
-  id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL UNIQUE, description TEXT NOT NULL,
-  spec TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL);
-""", """
--- secret is encrypted; tools = pinned definitions; policies = {tool: allow|ask|block} set by the user
-CREATE TABLE connectors(
-  id TEXT PRIMARY KEY, catalog TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
-  url TEXT NOT NULL UNIQUE, auth TEXT NOT NULL, access TEXT NOT NULL, secret TEXT NOT NULL,
-  tools TEXT NOT NULL, policies TEXT NOT NULL, created REAL NOT NULL);
-"""]
-
-
-@contextmanager
-def connect():
-    con = sqlite3.connect(config.DB_PATH, timeout=10)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA foreign_keys=ON")
-    try:
-        with con:
-            yield con
-    finally:
-        con.close()
+log = logging.getLogger(__name__)
+MIGRATIONS = Path(__file__).parent / "migrations"
+_pool: ConnectionPool | None = None
 
 
 def init():
-    config.FILES_DIR.mkdir(parents=True, exist_ok=True)
-    with connect() as c:
-        c.execute("PRAGMA journal_mode=WAL")
-        version = c.execute("PRAGMA user_version").fetchone()[0]
-        for i, script in enumerate(MIGRATIONS[version:], version + 1):
-            c.executescript(f"BEGIN; {script} PRAGMA user_version={i}; COMMIT;")
+    global _pool
+    _pool = ConnectionPool(config.DATABASE_URL, min_size=1, max_size=10, timeout=10,
+                           kwargs={"row_factory": dict_row}, open=True)
+    _pool.wait(30)
+    migrate()
 
 
-def rows(sql, *args):
-    with connect() as c:
-        return [dict(r) for r in c.execute(sql, args)]
+def close():
+    global _pool
+    if _pool:
+        _pool.close()
+        _pool = None
 
 
-def one(sql, *args):
-    found = rows(sql, *args)
-    return found[0] if found else None
+def migrate():
+    """Applies new files in order. The lock makes this safe when several instances start together."""
+    with _pool.connection() as c:
+        c.execute("SELECT pg_advisory_xact_lock(727001)")
+        c.execute("CREATE TABLE IF NOT EXISTS schema_migrations"
+                  "(name text PRIMARY KEY, checksum text NOT NULL, applied timestamptz NOT NULL DEFAULT now())")
+        done = {r["name"]: r["checksum"] for r in c.execute("SELECT name, checksum FROM schema_migrations")}
+        for path in sorted(MIGRATIONS.glob("*.sql")):
+            sql = path.read_text()
+            checksum = hashlib.sha256(sql.encode()).hexdigest()
+            if path.name in done:
+                if done[path.name] != checksum:
+                    raise RuntimeError(f"{path.name} was edited after it was applied; add a new migration instead")
+                continue
+            c.execute(sql)
+            c.execute("INSERT INTO schema_migrations (name, checksum) VALUES (%s, %s)", (path.name, checksum))
+            log.info("migration_applied", extra={"migration": path.name})
+
+
+def connection():
+    """One transaction: commits at the end of the with block, rolls back on error."""
+    return _pool.connection()
+
+
+def clean(value):
+    """PostgreSQL cannot store NUL characters, and tool output may contain them."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {clean(k): clean(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [clean(v) for v in value]
+    return value
+
+
+def dumps(value) -> str:
+    return json.dumps(clean(value), ensure_ascii=False)
+
+
+def rows(sql, *args) -> list[dict]:
+    with connection() as c:
+        return c.execute(sql, [clean(a) for a in args]).fetchall()
+
+
+def one(sql, *args) -> dict | None:
+    with connection() as c:
+        return c.execute(sql, [clean(a) for a in args]).fetchone()
 
 
 def run(sql, *args) -> int:
-    with connect() as c:
-        return c.execute(sql, args).rowcount
+    with connection() as c:
+        return c.execute(sql, [clean(a) for a in args]).rowcount
 
 
 # --- conversations -------------------------------------------------------
 def create_conversation(title="新對話"):
-    cid, now = uuid.uuid4().hex, time.time()
-    run("INSERT INTO conversations VALUES(?,?,?,?)", cid, title, now, now)
-    return one("SELECT * FROM conversations WHERE id=?", cid)
+    return one("INSERT INTO conversations (id, title) VALUES (%s, %s) RETURNING *", uuid.uuid4().hex, title)
 
 
 def get_conversation(cid):
-    return one("SELECT * FROM conversations WHERE id=?", cid)
+    return one("SELECT * FROM conversations WHERE id=%s", cid)
 
 
 def add_messages(cid, items):
     """items: [(role, content_dict, ui_dict)], written atomically so that a tool call is
     never stored without its result (Gemini rejects such a history)."""
-    now = time.time()
-    with connect() as c:
-        c.executemany(
-            "INSERT INTO messages(conversation_id,role,content,ui,created) VALUES(?,?,?,?,?)",
-            [(cid, r, json.dumps(m, ensure_ascii=False), json.dumps(u, ensure_ascii=False), now)
-             for r, m, u in items])
-        c.execute("UPDATE conversations SET updated=? WHERE id=?", (now, cid))
+    with connection() as c:
+        c.cursor().executemany(
+            "INSERT INTO messages (conversation_id, role, content, ui) VALUES (%s, %s, %s, %s)",
+            [(cid, r, dumps(m), dumps(u)) for r, m, u in items])
+        c.execute("UPDATE conversations SET updated=now() WHERE id=%s", (cid,))
 
 
 def get_messages(cid):
-    out = rows("SELECT * FROM messages WHERE conversation_id=? ORDER BY id", cid)
-    for m in out:
-        m["content"], m["ui"] = json.loads(m["content"]), json.loads(m["ui"])
-    return out
+    return rows("SELECT * FROM messages WHERE conversation_id=%s ORDER BY id", cid)
 
 
 # --- memories ------------------------------------------------------------
 def list_memories():
-    return rows("SELECT * FROM memories ORDER BY id")
+    return rows("SELECT id, text FROM memories ORDER BY id")
 
 
 def add_memory(text):
-    run("INSERT OR IGNORE INTO memories(text,created) VALUES(?,?)", text, time.time())
-    return one("SELECT * FROM memories WHERE text=?", text)
+    run("INSERT INTO memories (text) VALUES (%s) ON CONFLICT DO NOTHING", text)
+    return one("SELECT id, text FROM memories WHERE text=%s", clean(text))
 
 
 # --- extensions ----------------------------------------------------------
-def _ext(row):
-    if row:
-        row["spec"] = json.loads(row["spec"])
-    return row
-
-
 def list_extensions(status=None):
-    sql = "SELECT * FROM extensions" + (" WHERE status=?" if status else "") + " ORDER BY created"
-    return [_ext(r) for r in rows(sql, *([status] if status else []))]
+    if status:
+        return rows("SELECT * FROM extensions WHERE status=%s ORDER BY created, id", status)
+    return rows("SELECT * FROM extensions ORDER BY created, id")
 
 
 def get_extension(eid):
-    return _ext(one("SELECT * FROM extensions WHERE id=?", eid))
+    return one("SELECT * FROM extensions WHERE id=%s", eid)
 
 
 def add_extension(kind, name, description, spec, status="draft"):
-    eid = uuid.uuid4().hex
     try:
-        run("INSERT INTO extensions VALUES(?,?,?,?,?,?,?)", eid, kind, name, description,
-            json.dumps(spec, ensure_ascii=False), status, time.time())
-    except sqlite3.IntegrityError:
+        return one("INSERT INTO extensions (id, kind, name, description, spec, status) "
+                   "VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
+                   uuid.uuid4().hex, kind, name, description, dumps(spec), status)
+    except psycopg.errors.UniqueViolation:
         raise ValueError(f"name '{name}' already exists; pick another name") from None
-    return get_extension(eid)
