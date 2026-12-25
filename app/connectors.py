@@ -123,12 +123,22 @@ async def public_view(row) -> dict:
                        "read_only": t["read_only"], "policy": policy(row, t)} for t in row["tools"]]}
 
 
+def shared_client(catalog) -> dict | None:
+    """The OAuth app the administrator registered for everyone. Each user still authorizes their own account."""
+    found = {"github": (config.GITHUB_CLIENT_ID, config.GITHUB_CLIENT_SECRET),
+             "google_drive": (config.GOOGLE_CLIENT_ID, config.GOOGLE_CLIENT_SECRET) if config.GOOGLE_DRIVE else ("", ""),
+             }.get(catalog, ("", ""))
+    return {"client_id": found[0], "client_secret": found[1]} if all(found) else None
+
+
 # --- auth ----------------------------------------------------------------
 async def _settings(ctx):
     row = db.one("SELECT * FROM connectors WHERE url=%s AND user_id=%s", ctx.server_url, ctx.user_id)
     if not row or row["auth"] != "oauth":
         return None
-    e, s = entry(row), secret(row)
+    e, s = entry(row), secret(row) or shared_client(row["catalog"])
+    if not s:
+        raise ConnectorError("the shared OAuth app was removed")
     return ServerSettings(
         client=RegisteredClient(issuer=e["issuer"], client_id=s["client_id"], client_secret=s["client_secret"]),
         issuer=e["issuer"], scopes=e["scopes"][row["access"]], authorization_params=e.get("params", {}))
@@ -170,6 +180,8 @@ async def status(row) -> str:
 
 
 async def authorize(row, session_id) -> str:
+    if row["auth"] == "oauth" and not (secret(row) or shared_client(row["catalog"])):
+        raise ConnectorError(f"{row['name']} 的 OAuth 設定已被移除，請中斷後重新連接")
     try:
         request = await _auth(row).start_authorization(session_id=session_id, data={"id": row["id"]})
     except OAuthError as e:
@@ -262,6 +274,8 @@ async def create(uid, catalog, auth, access="read", name="", url="", token="", c
         data = {"token": token.strip()}
     elif auth == "oauth":
         data = {"client_id": client_id.strip(), "client_secret": client_secret.strip()}
+        if not any(data.values()) and shared_client(catalog):
+            data = {}  # looked up when needed, so a rotated secret works at once
     if not all(data.values()):
         raise ConnectorError("請填寫憑證")
     if auth != "none":

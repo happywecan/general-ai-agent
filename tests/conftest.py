@@ -18,8 +18,9 @@ OWNED = ("conversations", "memories", "extensions", "connectors", "projects", "d
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
-    for name in ("GOOGLE_CLIENT_ID", "MICROSOFT_CLIENT_ID"):
+    for name in ("GOOGLE_CLIENT_ID", "MICROSOFT_CLIENT_ID", "GITHUB_CLIENT_ID"):
         monkeypatch.setattr(config, name, "")
+    monkeypatch.setattr(config, "GOOGLE_DRIVE", False)
     monkeypatch.setattr(config, "GEMINI_API_KEY", "")  # a forgotten fake must fail, not cost money
     monkeypatch.setattr(sandbox, "_slots", asyncio.Semaphore(2))  # a semaphore belongs to one event loop
 

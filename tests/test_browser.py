@@ -7,7 +7,7 @@ from google.genai import types as T
 from playwright.sync_api import sync_playwright
 from test_app import call, chunk, script
 
-from app import config, db, llm, main, turns
+from app import config, connectors, db, llm, main, turns
 
 BUSY, IDLE = "#send[aria-label=停止]", "#send[aria-label=送出]"
 
@@ -180,3 +180,20 @@ def test_login_page_and_logout(data, chrome, monkeypatch):
         assert page.errors == []
         page.close()
     db.init()
+
+
+def test_connect_with_one_click(page, monkeypatch):
+    for key, value in {"SECRET_KEY": "k" * 64, "GITHUB_CLIENT_ID": "i", "GITHUB_CLIENT_SECRET": "s",
+                       "PUBLIC_URL": page.url.split("/#")[0].rstrip("/")}.items():
+        monkeypatch.setattr(config, key, value)
+    asked = []
+
+    async def authorize(row, session_id):
+        asked.append(row["catalog"])
+        return "https://provider.example/consent"
+    monkeypatch.setattr(connectors, "authorize", authorize)
+    page.route("https://provider.example/**", lambda r: r.fulfill(content_type="text/html", body="<h1>CONSENT</h1>"))
+    page.click("aside [data-tab=connectors]")
+    page.locator(".grid .card", has_text="GitHub 官方").get_by_text("連接", exact=True).click()
+    page.wait_for_selector("text=CONSENT")
+    assert asked == ["github"] and page.errors == []

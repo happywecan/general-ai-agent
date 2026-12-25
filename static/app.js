@@ -357,12 +357,21 @@ async function connectorsPane() {
     connected.length ? [el("h4", { textContent: "已加入" }), el("div", { className: "list" }, connected.map(c => el("button", { type: "button", className: "row", onclick: guard(() => connectorDetail(c)) },
       logo(c), el("span", { className: "text" }, el("div", { textContent: c.name }), el("div", { className: "dim", textContent: `${c.tools.length} 個工具` })), statusPill(c), icon("chevron"))))] : null,
     el("h4", { textContent: "目錄" }), el("div", { className: "grid" }, catalog.filter(c => !have.has(c.id)).map(c => el("div", { className: "card" },
-      el("div", { className: "row" }, logo(c), el("div", { className: "text" }, el("h3", { textContent: c.name }), el("div", { className: "dim", textContent: c.publisher })), btn("連接", guard(() => connectForm(c)))),
+      el("div", { className: "row" }, logo(c), el("div", { className: "text" }, el("h3", { textContent: c.name }), el("div", { className: "dim", textContent: c.publisher })), c.shared ? btn("選項", guard(() => connectForm(c, "oauth"))) : null, btn("連接", guard(() => oneClick(c) ? connectNow(c) : connectForm(c)), "solid")),
       el("p", { className: "dim", textContent: c.description })))),
     el("div", { className: "actions" }, btn("加入自訂 MCP server", guard(() => connectForm(null)))));
 }
 const field = (label, props) => { const input = el("input", { autocomplete: "off", ...props }); return [el("label", { className: "field" }, label, input), input]; };
 const choice = (label, options, value) => { const s = el("select", {}, options.map(([v, t]) => el("option", { value: v, textContent: t }))); if (value) s.value = value; return [el("label", { className: "field" }, label, s), s]; };
+// Nothing to fill in: go straight to the provider's consent page, or connect at once if there is no login.
+const oneClick = c => c.shared || c.auth.length === 1 && c.auth[0] !== "oauth" && c.auth[0] !== "token";
+async function connectNow(c) {
+  const auth = c.shared ? "oauth" : c.auth[0];
+  notice(`正在連接 ${c.name}…`);
+  const made = await json("/connectors", "POST", { catalog: c.id, auth });
+  if (auth !== "none") { location.href = (await json(`/connectors/${made.id}/authorize`, "POST")).url; return; }
+  notice(""); await loadConnectors(); await connectorDetail(made);
+}
 async function connectForm(c, auth) {
   const labels = { token: "存取權杖（token）", oauth: "OAuth 登入", oauth_auto: "OAuth 登入（自動註冊）", none: "不需登入" };
   const methods = c ? c.auth : ["oauth_auto", "none", "token"];
@@ -381,7 +390,8 @@ async function connectForm(c, auth) {
   if (c?.access) add("access", choice("存取範圍", [["read", "唯讀（建議）"], ["write", "可讀寫，寫入前會先問你"]]));
   const help = (text, url) => nodes.push(el("div", { className: "card" }, el("p", { className: "dim", textContent: text }), url ? el("div", { className: "actions" }, el("a", { className: "btn", href: url, target: "_blank", rel: "noopener noreferrer" }, "開啟設定頁", icon("link"))) : null));
   if (auth === "token") { if (c) help(c.token_help, c.token_url); add("token", field("Token", { type: "password", placeholder: "只會加密存在本機" })); }
-  if (auth === "oauth") {
+  if (auth === "oauth" && c.shared) help("管理者已經設定好，按下連接後到對方網站同意即可。");
+  else if (auth === "oauth") {
     help(c.oauth_help, c.oauth_url);
     nodes.push(el("div", { className: "field" }, "Redirect / callback URL", el("div", { className: "copyline" }, el("code", { textContent: c.redirect_uri }), copyButton(() => c.redirect_uri))));
     add("client_id", field("Client ID", {})); add("client_secret", field("Client secret", { type: "password" }));

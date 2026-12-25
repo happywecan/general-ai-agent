@@ -22,6 +22,10 @@ GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
 GOOGLE_ALLOWED_DOMAINS = _list("GOOGLE_ALLOWED_DOMAINS")  # Google Workspace domains
 GOOGLE_ALLOWED_EMAILS = _list("GOOGLE_ALLOWED_EMAILS")    # single accounts, such as a personal Gmail
 GOOGLE_METADATA_URL = "https://accounts.google.com/.well-known/openid-configuration"
+# OAuth apps registered once by the administrator, so that users connect with one click.
+GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "").strip()
+GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET", "").strip()
+GOOGLE_DRIVE = os.getenv("GOOGLE_DRIVE", "").strip().lower() == "true"  # the login client is also prepared for Drive
 MICROSOFT_CLIENT_ID = os.getenv("MICROSOFT_CLIENT_ID", "").strip()
 MICROSOFT_CLIENT_SECRET = os.getenv("MICROSOFT_CLIENT_SECRET", "").strip()
 MICROSOFT_TENANT_ID = os.getenv("MICROSOFT_TENANT_ID", "").strip()
@@ -38,7 +42,7 @@ TRACE_CONTENT = os.getenv("TRACE_CONTENT", "").lower() == "true"  # records prom
 GRAFANA_URL = os.getenv("GRAFANA_URL", "")
 # Replaced with *** in every log line.
 SECRETS = [s for s in (GEMINI_API_KEY, SECRET_KEY, os.getenv("POSTGRES_PASSWORD", ""),
-                       GOOGLE_CLIENT_SECRET, MICROSOFT_CLIENT_SECRET) if len(s) >= 8]
+                       GOOGLE_CLIENT_SECRET, MICROSOFT_CLIENT_SECRET, GITHUB_CLIENT_SECRET) if len(s) >= 8]
 
 # USD per 1M tokens (input, output), checked 2026-12-23. Update when Google changes prices.
 MODELS = {

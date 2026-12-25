@@ -83,6 +83,19 @@ docker compose exec -T db pg_dump -U agent -Fc agent > backup.dump
 
 側欄 → 連接器 → 連接。
 
+### 一鍵連接：管理者設定一次
+
+Notion、Linear 不用設定。GitHub 和 Google Drive 需要管理者先登記一次，之後每個人按「連接」就會直接跳到同意頁，授權的是各自的帳號。
+
+- **GitHub**：建立 [OAuth App](https://github.com/settings/applications/new)，Homepage 填 `http://localhost:8000`，callback 填
+  `http://localhost:8000/oauth/be900b6daa968c602cb4ce29596b7d0d/callback`，再把 ID 和 secret 填入 `GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`。
+- **Google Drive**：沿用登入的 OAuth client。在同一個專案啟用 Drive API 與 Drive MCP API（[官方說明](https://developers.google.com/workspace/drive/api/guides/configure-mcp-server)），在 client 多加一個 redirect URI
+  `http://localhost:8000/oauth/89a8000a68d759c68bfaeab5056d6734/callback`，再設定 `GOOGLE_DRIVE=true`。
+
+正式網域請把開頭換成 `PUBLIC_URL`，後面不變。GitHub OAuth 沒有唯讀的 repo 權限：平台只開放唯讀工具，但憑證本身可以寫入。想限制到特定 repo，請按「選項」改用 token。
+
+### 沒有設定時，每個人自己準備
+
 | 服務 | 登入方式 | 事前準備 |
 |---|---|---|
 | GitHub | Fine-grained token（建議）或 OAuth App | 建立 token，只選要開放的 repo，權限用 Read-only |

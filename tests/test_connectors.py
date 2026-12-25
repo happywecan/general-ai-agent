@@ -197,3 +197,32 @@ def test_oauth_callback_without_session_fails_safely(client, server):
     r = client.get("/oauth/abc/callback?code=x&state=y", follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/#connected=failed"
     assert not main.running
+
+
+# --- OAuth apps registered by the administrator --------------------------
+def test_shared_app_needs_no_credentials_from_the_user(client, server, monkeypatch):
+    body = {"catalog": "github", "auth": "oauth"}
+    assert client.post("/api/connectors", json=body).status_code == 400  # nothing is set up
+    monkeypatch.setattr(config, "PUBLIC_URL", "http://localhost")
+    monkeypatch.setattr(config, "GITHUB_CLIENT_ID", "shared-id")
+    monkeypatch.setattr(config, "GITHUB_CLIENT_SECRET", "shared-secret")
+    listed = client.get("/api/connectors")
+    assert {c["id"] for c in listed.json()["catalog"] if c["shared"]} == {"github"} and "shared-secret" not in listed.text
+    made = client.post("/api/connectors", json=body).json()
+    assert made["status"] == "needs_auth" and made["access"] == "read"
+    row = connectors.get(made["id"])
+    assert connectors.secret(row) == {}  # not copied: a rotated secret works at once
+    url = client.post(f"/api/connectors/{row['id']}/authorize").json()["url"]
+    assert url.startswith("https://github.com/login/oauth/authorize?") and "client_id=shared-id" in url
+    assert "shared-secret" not in url and "code_challenge" in url
+    monkeypatch.setattr(config, "GITHUB_CLIENT_ID", "")
+    r = client.post(f"/api/connectors/{row['id']}/authorize")
+    assert r.status_code == 400 and "重新連接" in r.json()["detail"]
+
+
+def test_drive_uses_the_login_app_only_when_prepared(client, monkeypatch):
+    monkeypatch.setattr(config, "GOOGLE_CLIENT_ID", "g")
+    monkeypatch.setattr(config, "GOOGLE_CLIENT_SECRET", "s")
+    assert connectors.shared_client("google_drive") is None
+    monkeypatch.setattr(config, "GOOGLE_DRIVE", True)
+    assert connectors.shared_client("google_drive") == {"client_id": "g", "client_secret": "s"}

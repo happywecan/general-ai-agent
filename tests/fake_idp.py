@@ -26,7 +26,11 @@ def serve(app, port):
     server = uvicorn.Server(uvicorn.Config(app, port=port, log_config=None, timeout_graceful_shutdown=2))
     thread = threading.Thread(target=server.run)
     thread.start()
+    deadline = time.monotonic() + 30
     while not server.started:
+        if not thread.is_alive() or time.monotonic() > deadline:  # say so instead of waiting forever
+            server.should_exit = True
+            raise RuntimeError("the test server did not start")
         time.sleep(0.02)
     try:
         yield

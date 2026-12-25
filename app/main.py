@@ -620,7 +620,7 @@ async def list_connectors(uid: Me):
     shown = ("name", "icon", "url", "description", "publisher", "auth", "access", "token_url", "token_help",
              "oauth_url", "oauth_help")
     return {"ready": bool(config.SECRET_KEY),
-            "catalog": [{"id": k, **{f: e[f] for f in shown if f in e},
+            "catalog": [{"id": k, "shared": connectors.shared_client(k) is not None, **{f: e[f] for f in shown if f in e},
                          **({"redirect_uri": connectors.redirect_uri(e["issuer"])} if "issuer" in e else {})}
                         for k, e in connectors.CATALOG.items()],
             "connected": [await connectors.public_view(r) for r in connectors.rows(uid)]}
