@@ -13,9 +13,13 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import config, db, main, sandbox  # noqa: E402
 
+OWNED = ("conversations", "memories", "extensions", "connectors", "projects", "documents", "schedules")
+
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
+    for name in ("GOOGLE_CLIENT_ID", "MICROSOFT_CLIENT_ID"):
+        monkeypatch.setattr(config, name, "")
     monkeypatch.setattr(config, "GEMINI_API_KEY", "")  # a forgotten fake must fail, not cost money
     monkeypatch.setattr(sandbox, "_slots", asyncio.Semaphore(2))  # a semaphore belongs to one event loop
 
@@ -35,7 +39,11 @@ def data(tmp_path, monkeypatch, database):
     monkeypatch.setattr(config, "SANDBOX_URL", "")
     db.init()
     db.run("TRUNCATE conversations, messages, memories, extensions, connectors, documents, chunks, "
-           "projects, settings, schedules, shares")
+           "runs, approvals, agents, projects, settings, schedules, shares, identities, sessions")
+    db.run("DELETE FROM users WHERE id <> 'local'")
+    db.run("UPDATE users SET instructions='', name='', email=''")
+    for table in OWNED:  # production keeps a default for the previous version; here a forgotten owner must fail
+        db.run(f"ALTER TABLE {table} ALTER COLUMN user_id DROP DEFAULT")
     yield
     db.close()
 

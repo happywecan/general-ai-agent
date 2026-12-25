@@ -48,7 +48,7 @@ def test_tool_loop_persists_and_replays_signature(client, monkeypatch):
     events = chat(client, cid)
     assert [e["type"] for e in events] == ["tool_start", "tool_end", "text", "text", "usage", "done"]
     assert events[4]["input"] == 200 and events[4]["cached"] == 80
-    assert db.list_memories()[0]["text"] == "likes tea"
+    assert db.list_memories("local")[0]["text"] == "likes tea"
     chat(client, cid, "again")
     replay = seen[2]["contents"]
     assert replay[1].parts[0].thought_signature == b"\xff\x00sig"
@@ -113,11 +113,11 @@ def test_extension_needs_human_approval(client, monkeypatch):
 
 
 async def test_draft_and_disabled_plugins_cannot_run(data):
-    e, _ = await extensions.propose_plugin("0" * 32, "weather", "Gets weather", "http", SCHEMA,
+    e, _ = await extensions.propose_plugin("local", "0" * 32, "weather", "Gets weather", "http", SCHEMA,
                                            "https://example.com/{city}", '{"city": "x"}')
     for status in ("draft", "disabled"):
         db.run("UPDATE extensions SET status=%s WHERE id=%s", status, e["id"])
-        result, _ = await tools.execute(agent.Context("0" * 32), "plugin_weather", {"city": "x"})
+        result, _ = await tools.execute(agent.Context("0" * 32, user_id="local"), "plugin_weather", {"city": "x"})
         assert "not enabled" in result["error"]
 
 
@@ -126,7 +126,7 @@ async def test_draft_and_disabled_plugins_cannot_run(data):
     "https://example.com:8443/{city}", "https://example.com/{other}", "file:///etc/{city}"])
 async def test_bad_http_plugins(data, url):
     with pytest.raises(ValueError):
-        await extensions.propose_plugin("0" * 32, "bad_one", "Bad plugin", "http", SCHEMA, url, '{"city": "x"}')
+        await extensions.propose_plugin("local", "0" * 32, "bad_one", "Bad plugin", "http", SCHEMA, url, '{"city": "x"}')
 
 
 @pytest.mark.parametrize("ip", ["127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0",

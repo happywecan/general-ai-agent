@@ -8,7 +8,7 @@ from google.genai import types as T
 from test_app import call, chat, chunk, new, script
 from test_knowledge_web import fake_embeddings, upload  # noqa: F401
 
-from app import agent, approvals, config, db, llm, research, scheduler, schedules, tools, turns, web
+from app import agent, approvals, clock, config, db, llm, research, scheduler, schedules, tools, turns, web
 
 
 def view(client, cid):
@@ -30,7 +30,7 @@ def test_edit_replaces_everything_after_it(client, monkeypatch):
     assert int(r.headers["x-message-id"]) > second["id"]
     assert [m["blocks"][0]["text"] for m in view(client, cid)["messages"]] == ["one", "x", "TWO", "x"]
     assert [texts(c)[-3:] for c in seen[-1]["contents"]][::2] == ["one", "TWO"]
-    assert db.one("SELECT count(*) AS n FROM messages WHERE replaced IS NOT NULL")["n"] == 4  # hidden, not lost
+    assert db.one("SELECT count(*) AS n FROM messages")["n"] == 8  # hidden, not lost
 
 
 def test_automatic_title_follows_the_edit(client, monkeypatch):
@@ -137,7 +137,7 @@ def test_project_documents_stay_in_the_project(client, monkeypatch, fake_embeddi
 
     def found(pid):
         from app import knowledge
-        return sorted(r["name"] for r in client.portal.call(knowledge.search, "VPN", pid))
+        return sorted(r["name"] for r in client.portal.call(knowledge.search, "local", "VPN", pid))
     assert found(None) == ["shared.md"] and found(a) == ["secret.md", "shared.md"]
     assert client.get("/api/documents").json()[0]["name"] == "shared.md"
     cid = client.post("/api/conversations", json={"project_id": a}).json()["id"]
@@ -148,7 +148,7 @@ def test_project_documents_stay_in_the_project(client, monkeypatch, fake_embeddi
 
 # --- documents and preview -----------------------------------------------
 async def test_document_tools(data):
-    ctx = agent.Context(db.create_conversation()["id"])
+    ctx = agent.Context(db.create_conversation("local")["id"], user_id="local")
     _, ui = await tools.execute(ctx, "write_document", {"filename": "a.html", "content": "<b>hi</b> x x"})
     assert ui["ok"] and ui["preview"] == "a.html"
     r, ui = await tools.execute(ctx, "edit_document", {"filename": "a.html", "old_text": "x", "new_text": "y"})
@@ -196,7 +196,7 @@ async def test_research_runs_two_rounds_and_survives_failures(data, monkeypatch)
     monkeypatch.setattr(web, "fetch", fetch)
     monkeypatch.setattr(llm, "generate", generate)
     events = []
-    ctx = agent.Context(db.create_conversation()["id"], events.append)
+    ctx = agent.Context(db.create_conversation("local")["id"], events.append, user_id="local")
     args = {"topic": "t", "questions": ["a", "bad", "c"]}
     assert not (await tools.execute(ctx, "deep_research", args))[1]["ok"] and not asked  # not switched on
     ctx.research = True
@@ -247,17 +247,22 @@ async def test_model_cannot_schedule_without_approval(data, monkeypatch):
         assert event["reason"] == "schedule"
         return {"decision": answers.pop(0)}
     monkeypatch.setattr(approvals, "ask", ask)
-    ctx = agent.Context(db.create_conversation()["id"], model=config.DEFAULT_MODEL, level="low", connector_ids=["c1"])
-    args = {"title": "News", "prompt": "Summarize news", "repeat": "daily",
-            "first_run": (datetime.now() + timedelta(days=1)).isoformat(timespec="minutes")}
-    assert (await tools.execute(ctx, "create_schedule", args))[1]["declined"] and not schedules.rows()
+    ctx = agent.Context(db.create_conversation("local")["id"], user_id="local", model=config.DEFAULT_MODEL, level="low", connector_ids=["c1"])
+    monkeypatch.setattr(clock, "now", lambda: datetime(2026, 12, 24, 0, 38).astimezone())
+    args = {"title": "News", "prompt": "Summarize news", "repeat": "daily", "time_of_day": "08:00"}
+    assert (await tools.execute(ctx, "create_schedule", args))[1]["declined"] and not schedules.rows("local")
     assert (await tools.execute(ctx, "create_schedule", args))[1]["ok"]
-    [row] = schedules.rows()
+    [row] = schedules.rows("local")
     assert row["connectors"] == ["c1"]
-    past = {**args, "repeat": "once", "first_run": "2020-01-01T08:00"}
+    assert row["next_run"].astimezone().isoformat()[:16] == "2026-12-24T08:00"  # today, not tomorrow
+    answers.append("once")
+    r, _ = await tools.execute(ctx, "create_schedule", {**args, "repeat": "once", "time_of_day": "00:10"})
+    assert r["next_run"].startswith("2026-12-25T00:10")
+    assert not (await tools.execute(ctx, "create_schedule", {**args, "repeat": "weekly"}))[1]["ok"]
+    past = {**args, "repeat": "once", "start_date": "2020-01-01"}
     assert "past" in (await tools.execute(ctx, "create_schedule", past))[0]["error"]
     assert (await tools.execute(ctx, "stop_schedule", {"schedule_id": row["id"]}))[1]["ok"]
-    assert not schedules.rows()[0]["enabled"]
+    assert not next(r for r in schedules.rows("local") if r["id"] == row["id"])["enabled"]
 
 
 def test_due_schedule_runs_once_in_its_own_conversation(client, monkeypatch):
@@ -271,11 +276,11 @@ def test_due_schedule_runs_once_in_its_own_conversation(client, monkeypatch):
 
     async def launch():
         cid = scheduler.launch(row)
-        await turns.running[cid]
+        await turns.running[cid].task
         return cid
     cid = client.portal.call(launch)
     assert view(client, cid)["title"] == "News" and "not present" in texts(seen[0]["contents"][0])
-    row = schedules.rows()[0]
+    row = schedules.rows("local")[0]
     assert row["enabled"] and row["conversation_id"] == cid and row["next_run"] > datetime.now().astimezone()
 
 

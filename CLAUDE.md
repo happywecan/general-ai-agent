@@ -10,11 +10,14 @@ Traditional Chinese; code, comments and commits are in English. README.md explai
     docker compose -f compose.yaml -f compose.dev.yaml up --build   # hot reload
     docker compose -f compose.test.yaml up -d --wait                # database for the tests
     uv run ruff check && uv run pytest                              # what CI runs
+    uv run python -m evals.run                                      # real model: before and after prompt changes
 
 ## CI/CD
 
 - Every change must pass lint and tests before it is pushed. Never skip, weaken or delete a test to get green.
 - A new feature or bug fix comes with a test that fails without it.
+- Changes to prompts, tool descriptions or models: run the evals and compare. A mistake the agent really made
+  becomes a case in `evals/cases.py`. Use `--save` only for a result you would defend.
 - UI changes need `tests/test_browser.py` (real Chrome): API tests do not notice a page that fails to load.
 - `main` is always deployable: CI publishes images tagged with the commit SHA. Roll back with an older TAG.
 - Schema changes are a new file in `app/migrations`. Applied files are immutable (checksums are verified),
@@ -33,6 +36,10 @@ Traditional Chinese; code, comments and commits are in English. README.md explai
 
 ## Security rules that must survive every change
 
+- Every row belongs to a user. Endpoints take `uid: Me`, answer 404 for things of others, and functions get the
+  user id as an argument. `test_nobody_reaches_another_users_data` walks all routes: extend it with new objects.
+- After a restart a tool runs again only if it is in `tools.REPEATABLE`. Anything that changes the outside is not.
+- An agent's tool list is enforced in `tools.execute`, not only hidden from the model.
 - Model output, files, web pages and connector results are untrusted data.
 - HTML written by the model is shown only through `/preview` (opaque origin, no network, never a top-level page).
 - Code and file parsing run only in the sandbox. Only `runner` may touch the Docker socket.

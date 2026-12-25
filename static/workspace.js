@@ -51,13 +51,13 @@ const newProject = guard(async () => {
 });
 async function openProject(id) {
   reset();
-  state.project = id;
+  state.project = id; state.agent = null; renderComposer();
   history.replaceState(null, "", "#project=" + id);
   document.body.classList.remove("fresh");
   const seq = state.seq;
   await loadConversations();
   const refresh = async () => {
-    const p = projectOf(id), files = await uploader(id, refresh)();
+    const p = projectOf(id), files = await uploader("project_id=" + id, refresh)();
     if (seq !== state.seq || state.cid) return;
     const input = $("project-instructions")?.value ?? p.instructions;
     const text = el("textarea", { id: "project-instructions", rows: 5, maxLength: 8000, value: input, placeholder: "例如：這是客戶 A 的提案，語氣正式，金額一律用新台幣。" });

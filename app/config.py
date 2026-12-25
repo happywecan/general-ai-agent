@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -7,8 +8,25 @@ ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-SECRET_KEY = os.getenv("SECRET_KEY", "").strip()  # encrypts connector credentials at rest
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip()  # encrypts connector credentials at rest, signs login cookies
 PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8000").rstrip("/")  # OAuth redirects come back here
+
+
+def _list(name):
+    return {v.strip().lower() for v in os.getenv(name, "").split(",") if v.strip()}
+
+
+# Login. Without any of these the app has a single local user and no login.
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+GOOGLE_ALLOWED_DOMAINS = _list("GOOGLE_ALLOWED_DOMAINS")  # Google Workspace domains
+GOOGLE_ALLOWED_EMAILS = _list("GOOGLE_ALLOWED_EMAILS")    # single accounts, such as a personal Gmail
+GOOGLE_METADATA_URL = "https://accounts.google.com/.well-known/openid-configuration"
+MICROSOFT_CLIENT_ID = os.getenv("MICROSOFT_CLIENT_ID", "").strip()
+MICROSOFT_CLIENT_SECRET = os.getenv("MICROSOFT_CLIENT_SECRET", "").strip()
+MICROSOFT_TENANT_ID = os.getenv("MICROSOFT_TENANT_ID", "").strip()
+MICROSOFT_METADATA_URL = "https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration"
+
 DATA_DIR = Path(os.getenv("DATA_DIR", ROOT / "data"))
 FILES_DIR = DATA_DIR / "files"
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://agent:agent@127.0.0.1:5432/agent")
@@ -19,7 +37,8 @@ OTEL_ENDPOINT = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 TRACE_CONTENT = os.getenv("TRACE_CONTENT", "").lower() == "true"  # records prompts and tool data
 GRAFANA_URL = os.getenv("GRAFANA_URL", "")
 # Replaced with *** in every log line.
-SECRETS = [s for s in (GEMINI_API_KEY, SECRET_KEY, os.getenv("POSTGRES_PASSWORD", "")) if len(s) >= 8]
+SECRETS = [s for s in (GEMINI_API_KEY, SECRET_KEY, os.getenv("POSTGRES_PASSWORD", ""),
+                       GOOGLE_CLIENT_SECRET, MICROSOFT_CLIENT_SECRET) if len(s) >= 8]
 
 # USD per 1M tokens (input, output), checked 2026-12-23. Update when Google changes prices.
 MODELS = {
@@ -60,7 +79,8 @@ SANDBOX_IMAGE = os.getenv("SANDBOX_IMAGE", "general-ai-agent-sandbox")
 SANDBOX_TIMEOUT = 30
 SANDBOX_URL = os.getenv("SANDBOX_URL", "")  # set by compose; empty = call the local Docker CLI
 HTTP_CACHE_TTL = 300      # seconds an HTTP plugin response is reused
-APPROVAL_TIMEOUT = 600    # seconds to wait for the user's decision
+APPROVAL_TIMEOUT = 12 * 3600  # seconds to wait for a decision; a scheduled run can wait until the morning
+MID_CALL_TIMEOUT = 600    # the same for a question from inside a running connector call
 MAX_CONNECTOR_TOOLS = 100
 MAX_CONNECTOR_RESULT = 40_000  # characters
-ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
+ALLOWED_HOSTS = ["127.0.0.1", "localhost", urlsplit(PUBLIC_URL).hostname]

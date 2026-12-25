@@ -4,7 +4,7 @@ import calendar
 import uuid
 from datetime import datetime, timedelta
 
-from . import db
+from . import clock, db
 
 REPEAT = ("once", "daily", "weekdays", "weekly", "monthly")
 MAX_ENABLED = 20
@@ -33,35 +33,38 @@ def next_run(first: datetime, repeat: str, after: datetime) -> datetime | None:
         day += timedelta(days=1)
 
 
-def prepare(title, prompt, first_run, repeat) -> dict:
+def prepare(uid, title, prompt, first_run, repeat, roll=False) -> dict:
+    """roll: a single run whose time of day has passed moves to tomorrow."""
     title, prompt = title.strip()[:100], prompt.strip()
     if not title or not 2 <= len(prompt) <= 5000 or repeat not in REPEAT:
         raise ValueError("title, prompt (2-5000 characters) and a valid repeat are required")
-    first, now = datetime.fromisoformat(first_run).astimezone(), datetime.now().astimezone()
+    first, now = datetime.fromisoformat(first_run).astimezone(), clock.now()
+    if roll and repeat == "once" and first <= now:
+        first += timedelta(days=1)
     upcoming = next_run(first, repeat, max(now, first - timedelta(seconds=1)))
     if not upcoming:
         raise ValueError(f"first_run is in the past; it is now {now:%Y-%m-%d %H:%M}")
-    if db.one("SELECT count(*) AS n FROM schedules WHERE enabled")["n"] >= MAX_ENABLED:
+    if db.one("SELECT count(*) AS n FROM schedules WHERE enabled AND user_id=%s", uid)["n"] >= MAX_ENABLED:
         raise ValueError(f"at most {MAX_ENABLED} active schedules")
     return {"title": title, "prompt": prompt, "repeat": repeat, "first_run": first, "next_run": upcoming}
 
 
-def create(ready, model, level, connectors=(), project_id=None) -> dict:
-    row = {**ready, "id": uuid.uuid4().hex, "model": model, "level": level, "connectors": db.dumps(list(connectors)),
-           "project_id": project_id}
+def create(uid, ready, model, level, connectors=(), project_id=None, agent_id=None) -> dict:
+    row = {**ready, "id": uuid.uuid4().hex, "user_id": uid, "model": model, "level": level, "connectors": db.dumps(list(connectors)),
+           "project_id": project_id, "agent_id": agent_id}
     return db.one(f"INSERT INTO schedules ({', '.join(row)}) VALUES ({', '.join(['%s'] * len(row))}) RETURNING *",  # noqa: S608
                   *row.values())
 
 
-def rows():
-    return db.rows("SELECT * FROM schedules ORDER BY enabled DESC, next_run, id")
+def rows(uid):
+    return db.rows("SELECT * FROM schedules WHERE user_id=%s ORDER BY enabled DESC, next_run, id", uid)
 
 
-def set_enabled(sid, enabled) -> bool:
-    row = db.one("SELECT * FROM schedules WHERE id=%s", sid)
+def set_enabled(uid, sid, enabled) -> bool:
+    row = db.one("SELECT * FROM schedules WHERE id=%s AND user_id=%s", sid, uid)
     if not row:
         return False
-    upcoming = next_run(row["first_run"], row["repeat"], datetime.now().astimezone()) if enabled else row["next_run"]
+    upcoming = next_run(row["first_run"], row["repeat"], clock.now()) if enabled else row["next_run"]
     if not upcoming:
         raise ValueError("這個單次排程的時間已經過了")
     return db.run("UPDATE schedules SET enabled=%s, next_run=%s WHERE id=%s", enabled, upcoming, sid) > 0
@@ -73,7 +76,7 @@ def claim() -> dict | None:
         row = c.execute("SELECT * FROM schedules WHERE enabled AND next_run <= now() "
                         "ORDER BY next_run LIMIT 1 FOR UPDATE SKIP LOCKED").fetchone()
         if row:
-            upcoming = next_run(row["first_run"], row["repeat"], datetime.now().astimezone())
+            upcoming = next_run(row["first_run"], row["repeat"], clock.now())
             c.execute("UPDATE schedules SET next_run=%s, enabled=%s WHERE id=%s",
                       (upcoming or row["next_run"], upcoming is not None, row["id"]))
     return row

@@ -18,7 +18,7 @@ from opentelemetry import logs, metrics, trace
 from . import config
 
 STANDARD = set(vars(logging.makeLogRecord({}))) | {"message", "asctime", "taskName", "color_message"}
-SKIP_PATHS = "health,/icons,/vendor,style.css,app.js"
+SKIP_PATHS = "health,/icons,/vendor,\\.css,\\.js,/callback"  # callback URLs carry login codes
 
 tracer = trace.get_tracer("agent")
 meter = metrics.get_meter("agent")

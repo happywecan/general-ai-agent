@@ -37,12 +37,15 @@
   <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V4M8 8l4-4 4 4M6 12v6a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-6"/></symbol>
   <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="13" r="7.500"/><path d="M12 9v4l2.500 1.500M4 5l2.500-2M20 5l-2.500-2"/></symbol>
   <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11M7.500 11l4.500 4.500 4.500-4.500M5 20h14"/></symbol>
+  <symbol id="i-agent" viewBox="0 0 24 24"><rect x="4.500" y="8" width="15" height="11" rx="3"/><path d="M12 8V4.500M9.500 12.500v2M14.500 12.500v2M2.500 12.500v3M21.500 12.500v3"/><circle cx="12" cy="3.800" r=".8"/></symbol>
 </svg>
 
 <aside id="sidebar">
   <div class="brand"><span>General Agent</span><button class="icon-btn" id="collapse" aria-label="收合側欄"><svg><use href="#i-panel"/></svg></button></div>
   <button id="new" class="nav"><svg><use href="#i-edit"/></svg>新對話</button>
   <label class="search"><svg><use href="#i-search"/></svg><input id="filter" type="search" placeholder="搜尋對話" aria-label="搜尋對話"></label>
+  <div class="group">Agent<button class="icon-btn" id="agent-new" aria-label="新增 agent"><svg><use href="#i-plus"/></svg></button></div>
+  <nav id="agents" aria-label="Agent"></nav>
   <div class="group">專案<button class="icon-btn" id="project-new" aria-label="新增專案"><svg><use href="#i-plus"/></svg></button></div>
   <nav id="projects" aria-label="專案"></nav>
   <nav id="conversations" aria-label="歷史對話"></nav>
@@ -56,7 +59,7 @@
 </aside>
 
 <main>
-  <header><button class="icon-btn" id="expand" aria-label="展開側欄"><svg><use href="#i-panel"/></svg></button><h1 id="title"></h1><span id="status" role="status"></span><select id="move" aria-label="所屬專案" hidden></select><button class="icon-btn" id="share-open" aria-label="分享" title="分享" hidden><svg><use href="#i-share"/></svg></button></header>
+  <header><button class="icon-btn" id="expand" aria-label="展開側欄"><svg><use href="#i-panel"/></svg></button><h1 id="title"></h1><span id="agent-name" class="pill ok" hidden></span><span id="status" role="status"></span><select id="move" aria-label="所屬專案" hidden></select><button class="icon-btn" id="share-open" aria-label="分享" title="分享" hidden><svg><use href="#i-share"/></svg></button></header>
   <section id="messages"></section>
   <form id="composer">
     <div class="box">
@@ -100,5 +103,6 @@
 <script src="ui.js"></script>
 <script src="app.js"></script>
 <script src="workspace.js"></script>
+<script src="agents.js"></script>
 </body>
 </html>

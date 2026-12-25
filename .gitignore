@@ -8,3 +8,6 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .DS_Store
+
+# Eval runs (the accepted scores are in evals/baseline.json)
+evals/results/

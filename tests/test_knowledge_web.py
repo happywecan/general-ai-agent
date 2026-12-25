@@ -69,7 +69,7 @@ def test_upload_search_cite_delete(client, fake_embeddings, monkeypatch):
     # An exact code is found by keyword although its vector says nothing.
     with db.connection():
         pass
-    found = client.portal.call(knowledge.search, "zx9000")
+    found = client.portal.call(knowledge.search, "local", "zx9000")
     assert found[0]["name"] == "it.txt"
     assert client.post("/api/documents", files={"file": ("copy.txt", "員工每年有特休 14 天。".encode())}).status_code == 400
     assert client.post("/api/documents", files={"file": ("a.exe", b"x")}).status_code == 400
@@ -198,7 +198,7 @@ def test_edited_migration_is_refused(data):
             db.migrate()
     finally:
         db.run("DROP TABLE schema_migrations, conversations, messages, memories, extensions, connectors, documents, chunks, "
-               "projects, settings, schedules, shares")
+               "runs, approvals, agents, projects, settings, schedules, shares, users, identities, sessions")
 
 
 def test_sqlite_import(data, tmp_path):
@@ -213,7 +213,7 @@ def test_sqlite_import(data, tmp_path):
     old.close()
     import_sqlite.run()
     assert db.get_conversation("c1")["title"] == "舊對話" and db.get_messages("c1")[0]["content"] == {"parts": []}
-    assert db.add_memory("new")["id"] == 4
+    assert db.add_memory("local", "new")["id"] == 4
     assert not (tmp_path / "agent.db").exists() and (tmp_path / "agent.db.migrated").exists()
     import_sqlite.run()
 

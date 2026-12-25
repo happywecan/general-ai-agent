@@ -31,7 +31,6 @@ from mcp.types import ElicitationCapability, ElicitResult, FormElicitationCapabi
 from . import approvals, config, db, files, safe_http
 
 log = logging.getLogger(__name__)
-USER = "local"  # single-user app; becomes the real user id once there is a login
 DRIVE = "https://www.googleapis.com/auth/drive"
 CATALOG = {
     "github": {
@@ -90,8 +89,8 @@ def get(cid):
     return db.one("SELECT * FROM connectors WHERE id=%s", cid)
 
 
-def rows():
-    return db.rows("SELECT * FROM connectors ORDER BY slug")
+def rows(uid):
+    return db.rows("SELECT * FROM connectors WHERE user_id=%s ORDER BY slug", uid)
 
 
 def secret(row) -> dict:
@@ -126,7 +125,7 @@ async def public_view(row) -> dict:
 
 # --- auth ----------------------------------------------------------------
 async def _settings(ctx):
-    row = db.one("SELECT * FROM connectors WHERE url=%s", ctx.server_url)
+    row = db.one("SELECT * FROM connectors WHERE url=%s AND user_id=%s", ctx.server_url, ctx.user_id)
     if not row or row["auth"] != "oauth":
         return None
     e, s = entry(row), secret(row)
@@ -157,7 +156,7 @@ def _auth(row):
         return None
     if row["auth"] == "token":
         return BearerAuth(secret(row)["token"])
-    return oauth_app().auth(row["url"], user_id=USER)
+    return oauth_app().auth(row["url"], user_id=row["user_id"])
 
 
 async def status(row) -> str:
@@ -180,10 +179,10 @@ async def authorize(row, session_id) -> str:
     return request.url
 
 
-async def finish(url, session_id):
-    result = await oauth_app().finish_authorization(url, user_id=USER, session_id=session_id)
+async def finish(uid, url, session_id):
+    result = await oauth_app().finish_authorization(url, user_id=uid, session_id=session_id)
     row = get(result.data["id"])
-    if row:
+    if row and row["user_id"] == uid:
         await refresh(row)
 
 
@@ -241,7 +240,7 @@ async def refresh(row) -> dict:
     return get(row["id"])
 
 
-async def create(catalog, auth, access="read", name="", url="", token="", client_id="", client_secret="") -> dict:
+async def create(uid, catalog, auth, access="read", name="", url="", token="", client_id="", client_secret="") -> dict:
     e = CATALOG.get(catalog)
     if catalog and not e:
         raise ConnectorError("未知的連接器")
@@ -267,17 +266,17 @@ async def create(catalog, auth, access="read", name="", url="", token="", client
         raise ConnectorError("請填寫憑證")
     if auth != "none":
         _fernet()
-    if db.one("SELECT 1 FROM connectors WHERE url=%s", url):
+    if db.one("SELECT 1 FROM connectors WHERE url=%s AND user_id=%s", url, uid):
         raise ConnectorError("已經加入過這個連接器")
-    taken = {r["slug"] for r in rows()}
+    taken = {r["slug"] for r in rows(uid)}
     base = catalog or re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:16] or "mcp"
     slug, n = base, 1
     while slug in taken or (not catalog and slug in CATALOG):
         n += 1
         slug = f"{base}{n}"
     cid = uuid.uuid4().hex
-    db.run("INSERT INTO connectors (id, catalog, slug, name, url, auth, access, secret) "
-           "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)", cid, catalog, slug, name, url, auth, access,
+    db.run("INSERT INTO connectors (id, user_id, catalog, slug, name, url, auth, access, secret) "
+           "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)", cid, uid, catalog, slug, name, url, auth, access,
            _fernet().encrypt(json.dumps(data).encode()).decode() if data else "")
     if auth in ("none", "token"):  # verify now; do not keep a connector that never worked
         try:
@@ -309,14 +308,14 @@ def function_name(slug, tool) -> str:
     return name if len(name) <= 64 else name[:55] + "_" + hashlib.sha256(tool.encode()).hexdigest()[:8]
 
 
-def active(ids) -> dict:
+def active(uid, ids) -> dict:
     """{function name: (row, tool)} for the connectors switched on in this chat."""
     return {function_name(r["slug"], t["name"]): (r, t)
-            for r in rows() if r["id"] in ids for t in r["tools"] if policy(r, t) != "block"}
+            for r in rows(uid) if r["id"] in ids for t in r["tools"] if policy(r, t) != "block"}
 
 
-def prompt(ids) -> str:
-    on = [r["name"] for r in rows() if r["id"] in ids and r["tools"]]
+def prompt(uid, ids) -> str:
+    on = [r["name"] for r in rows(uid) if r["id"] in ids and r["tools"]]
     off = [e["name"] for e in CATALOG.values() if e["name"] not in on]
     return (f"\nConnected services: {', '.join(on) or 'none'}. Their tools are named <service>__<tool>.\n"
             f"Available but not connected or switched off: {', '.join(off)}. If one is needed, tell the user to open "
@@ -352,7 +351,7 @@ def _convert(result, cid) -> tuple[dict, list[str]]:
 async def call(ctx, row, tool, args) -> tuple[dict, dict]:
     # Read the policy again: the user may have changed or removed it since the prompt was built.
     row = get(row["id"])
-    if not row or tool not in row["tools"] or policy(row, tool) == "block":
+    if not row or row["user_id"] != ctx.user_id or tool not in row["tools"] or policy(row, tool) == "block":
         raise ConnectorError("this tool is no longer available")
     label = {"name": row["name"], "icon": entry(row).get("icon", ""), "title": tool["title"], "private": is_private(row)}
     if policy(row, tool) == "ask":
@@ -365,7 +364,7 @@ async def call(ctx, row, tool, args) -> tuple[dict, dict]:
             set_policy(get(row["id"]), [tool["name"]], "allow")
 
     async def elicit(_, params):
-        answer = await approvals.ask(ctx, connector=label, name=tool["name"], message=params.message[:2000],
+        answer = await approvals.ask(ctx, resumable=False, connector=label, name=tool["name"], message=params.message[:2000],
                                      schema=params.requested_schema)
         if answer["decision"] == "deny":
             return ElicitResult(action="decline")

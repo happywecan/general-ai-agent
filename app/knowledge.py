@@ -52,13 +52,14 @@ def tokens(text: str) -> str:
 
 
 # --- documents -----------------------------------------------------------
-def list_documents(project_id=None):
-    """The documents of one project, or the shared ones."""
+def list_documents(uid, project_id=None, agent_id=None):
+    """The documents of one project or agent, or those for every conversation."""
     return db.rows("SELECT id, name, bytes, status, error, chunks, created FROM documents "
-                   "WHERE project_id IS NOT DISTINCT FROM %s::text ORDER BY created DESC, id", project_id)
+                   "WHERE user_id=%s AND project_id IS NOT DISTINCT FROM %s::text "
+                   "AND agent_id IS NOT DISTINCT FROM %s::text ORDER BY created DESC, id", uid, project_id, agent_id)
 
 
-def add(name: str, data: bytes, project_id=None) -> dict:
+def add(uid, name: str, data: bytes, project_id=None, agent_id=None) -> dict:
     name = files.safe_name(name)
     if Path(name).suffix.lower() not in parsing.SUFFIXES:
         raise ValueError("支援的格式：" + "、".join(sorted(s[1:] for s in parsing.SUFFIXES)))
@@ -68,10 +69,10 @@ def add(name: str, data: bytes, project_id=None) -> dict:
     _path(doc_id).parent.mkdir(parents=True, exist_ok=True)
     _path(doc_id).write_bytes(data)
     try:
-        row = db.one("INSERT INTO documents (id, name, sha256, bytes, embedding_model, project_id) "
-                     "VALUES (%s, %s, %s, %s, %s, %s) "
+        row = db.one("INSERT INTO documents (id, name, sha256, bytes, embedding_model, project_id, "
+                     "agent_id, user_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
                      "RETURNING id, name, bytes, status, error, chunks, created",
-                     doc_id, name, hashlib.sha256(data).hexdigest(), len(data), config.EMBEDDING_MODEL, project_id)
+                     doc_id, name, hashlib.sha256(data).hexdigest(), len(data), config.EMBEDDING_MODEL, project_id, agent_id, uid)
     except psycopg.errors.UniqueViolation:
         _path(doc_id).unlink()
         raise ValueError("這份文件已經在知識庫裡了") from None
@@ -79,15 +80,15 @@ def add(name: str, data: bytes, project_id=None) -> dict:
     return row
 
 
-def delete(doc_id) -> bool:
-    found = db.run("DELETE FROM documents WHERE id=%s", doc_id) > 0
+def delete(uid, doc_id) -> bool:
+    found = db.run("DELETE FROM documents WHERE id=%s AND user_id=%s", doc_id, uid) > 0
     if found:
         _path(doc_id).unlink(missing_ok=True)
     return found
 
 
-def retry(doc_id):
-    db.run("UPDATE documents SET status='processing', error='', attempts=0 WHERE id=%s AND status='failed'", doc_id)
+def retry(uid, doc_id):
+    db.run("UPDATE documents SET status='processing', error='', attempts=0 WHERE id=%s AND user_id=%s AND status='failed'", doc_id, uid)
     _wake.set()
 
 
@@ -139,13 +140,16 @@ SEARCH = """
 WITH semantic AS (
   SELECT id, row_number() OVER (ORDER BY distance) AS rank, 1 - distance AS similarity FROM (
     SELECT c.id, c.embedding <=> %(vector)s::vector AS distance
-    FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.project_id IS NULL OR d.project_id = %(project)s::text
+    FROM chunks c JOIN documents d ON d.id = c.document_id 
+    WHERE d.user_id = %(user)s AND (d.project_id IS NULL OR d.project_id = %(project)s::text)
+      AND (d.agent_id IS NULL OR d.agent_id = %(agent)s::text)
     ORDER BY c.embedding <=> %(vector)s::vector LIMIT 40) nearest
 ), keyword AS (
   SELECT id, row_number() OVER (ORDER BY score DESC, id) AS rank FROM (
     SELECT c.id, ts_rank_cd(c.search, q) AS score
     FROM chunks c JOIN documents d ON d.id = c.document_id, (SELECT replace(plainto_tsquery('simple', %(tokens)s)::text, '&', '|')::tsquery AS q) query
-    WHERE c.search @@ q AND (d.project_id IS NULL OR d.project_id = %(project)s::text) ORDER BY score DESC, c.id LIMIT 40) matches
+    WHERE c.search @@ q AND d.user_id = %(user)s AND (d.project_id IS NULL OR d.project_id = %(project)s::text)
+      AND (d.agent_id IS NULL OR d.agent_id = %(agent)s::text) ORDER BY score DESC, c.id LIMIT 40) matches
 )
 SELECT c.id, d.name, c.page, c.text, semantic.similarity
 FROM semantic FULL JOIN keyword USING (id) JOIN chunks c USING (id) JOIN documents d ON d.id = c.document_id
@@ -154,18 +158,20 @@ LIMIT %(limit)s
 """
 
 
-async def search(query: str, project_id=None, limit=6) -> list[dict]:
+async def search(uid, query: str, project_id=None, agent_id=None, limit=6) -> list[dict]:
     """Meaning (vectors) and exact words (full text) are ranked separately, then merged with RRF."""
     [vector] = await llm.embed([f"task: question answering | query: {query}"])
     with telemetry.span("knowledge_search") as s:
         with db.connection() as c:
             # Keep walking the index until enough rows pass the project filter.
             c.execute("SET LOCAL hnsw.iterative_scan = strict_order")
-            found = c.execute(SEARCH, {"project": project_id, "vector": str(vector), "tokens": tokens(query), "limit": limit}).fetchall()
+            found = c.execute(SEARCH, {"user": uid, "project": project_id, "agent": agent_id, "vector": str(vector), "tokens": tokens(query), "limit": limit}).fetchall()
         s.set_attribute("knowledge.results", len(found))
     return found
 
 
-def names(project_id=None) -> list[str]:
-    return [r["name"] for r in db.rows("SELECT name FROM documents WHERE status='ready' "
-                                       "AND (project_id IS NULL OR project_id=%s::text) ORDER BY created, id LIMIT 50", project_id)]
+def names(uid, project_id=None, agent_id=None) -> list[str]:
+    return [r["name"] for r in db.rows("SELECT name FROM documents WHERE status='ready' AND user_id=%s "
+                                       "AND (project_id IS NULL OR project_id=%s::text) "
+                                       "AND (agent_id IS NULL OR agent_id=%s::text) ORDER BY created, id LIMIT 50",
+                                       uid, project_id, agent_id)]

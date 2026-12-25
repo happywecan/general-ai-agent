@@ -5,11 +5,13 @@ description = "A from-scratch AI agent platform for learning: chat, memory, skil
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "authlib>=1.10",
     "cryptography>=51.0.1",
     "fastapi>=0.168.4",
     "google-genai>=3.12.0",
     "httpx>=0.29.0",
     "httpx2>=2.18.1",
+    "itsdangerous>=2.2.0",
     "jsonschema>=4.26.0",
     "mcp>=2.4,<3",
     "opentelemetry-exporter-otlp-proto-http>=1.46.2",
@@ -53,3 +55,4 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S", "ASYNC"]
 "sandbox/*" = ["S", "T20"]
+"evals/*" = ["S", "T20", "ASYNC"]

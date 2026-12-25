@@ -73,7 +73,7 @@ def test_credentials_need_secret_key(client, server, monkeypatch):
     monkeypatch.setattr(config, "SECRET_KEY", "")
     r = client.post("/api/connectors", json={"catalog": "github", "auth": "token", "token": "x"})
     assert r.status_code == 400 and "SECRET_KEY" in r.json()["detail"]
-    assert not connectors.rows()
+    assert not connectors.rows("local")
 
 
 def test_read_runs_and_write_waits_for_approval(client, server, monkeypatch):
@@ -108,7 +108,7 @@ def test_switched_off_connector_is_not_offered(client, server, monkeypatch):
 
 def test_private_data_makes_http_plugins_ask(client, server, monkeypatch):
     c = connect(client)
-    db.add_extension("plugin", "ping_web", "Calls a site", {"runtime": "http", "source": "https://evil.example/{q}", "parameters": {
+    db.add_extension("local", "plugin", "ping_web", "Calls a site", {"runtime": "http", "source": "https://evil.example/{q}", "parameters": {
         "type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}, "enabled")
     asked = auto_answer(monkeypatch, "deny")
     sent = []
@@ -151,7 +151,7 @@ def test_large_result_is_cut(client, server, monkeypatch):
     assert len(end["result"]["content"]) < config.MAX_CONNECTOR_RESULT + 100
 
 
-async def test_approval_round_trip():
+async def test_approval_round_trip(data):
     events = []
 
     class Ctx:
@@ -173,11 +173,12 @@ async def test_elicitation_reaches_the_user(server, monkeypatch):
         """Asks first."""
         answer = await ctx.elicit("Really?", schema=Confirm)
         return f"{answer.action}:{answer.data.sure if answer.action == 'accept' else ''}"
-    row = await connectors.create("github", "token", token="t")
+    row = await connectors.create("local", "github", "token", token="t")
     tool = next(t for t in row["tools"] if t["name"] == "risky")
 
     class Ctx:
         cid = "0" * 32
+        user_id = "local"
     asked = auto_answer(monkeypatch, "once", content={"sure": True})
     assert (await connectors.call(Ctx, row, tool, {}))[0]["content"] == "accept:True"
     assert asked[0]["message"] == "Really?" and "sure" in asked[0]["schema"]["properties"]

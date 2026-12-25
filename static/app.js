@@ -6,13 +6,14 @@ const TOOLS = { run_python: ["執行 Python", "code"], generate_image: ["生成�
   deep_research: ["深入研究", "search"], write_document: ["撰寫文件", "file"], read_document: ["讀取文件", "file"], edit_document: ["修改文件", "edit"],
   create_schedule: ["建立排程", "clock"], list_schedules: ["查看排程", "clock"], stop_schedule: ["停用排程", "clock"] };
 const REPEAT = { once: "一次", daily: "每天", weekdays: "週一至週五", weekly: "每週", monthly: "每月" };
-const state = { cid: null, config: null, extensions: [], connectors: null, conversations: [], projects: [], project: null, research: false, last: null, attachments: [],
+const state = { cid: null, config: null, extensions: [], connectors: null, conversations: [], projects: [], project: null, agents: [], agent: null, research: false, last: null, attachments: [],
   streaming: null, seq: 0, stick: true, busy: false, snapshot: "", off: new Set(JSON.parse(localStorage.off || "[]")) };
 
 async function api(path, method = "GET", body) {
   const form = body instanceof FormData;
   const res = await fetch("/api" + path, { method, body: form ? body : body && JSON.stringify(body),
     headers: { "X-Agent-UI": "1", ...(body && !form ? { "Content-Type": "application/json" } : {}) } });
+  if (res.status === 401) { sessionStorage.returnTo = location.pathname + location.hash; location.href = "/login.html"; return new Promise(() => {}); }
   if (!res.ok) {
     const detail = (await res.json().catch(() => ({}))).detail;
     throw new Error(typeof detail === "string" ? detail : `發生錯誤（HTTP ${res.status}）`);
@@ -80,23 +81,34 @@ function userView(m) {
   const node = el("div", { className: "msg user" });
   const tool = (label, glyph, fn) => el("button", { type: "button", className: "icon-btn", ariaLabel: label, title: label, onclick: fn }, icon(glyph));
   const show = () => node.replaceChildren(...[...(m.files || []).map(fileView), text ? el("div", { className: "bubble", textContent: text }) : null,
-    el("div", { className: "tools" }, text ? copyButton(() => text) : null, m.id ? tool("編輯", "edit", edit) : null)].filter(Boolean));
+    el("div", { className: "tools" }, text ? copyButton(() => text) : null, m.id ? tool("編輯", "edit", edit) : null, versionNav(m))].filter(Boolean));
   const edit = () => {
     if (state.busy) return notice("請先等回覆完成或按停止");
     const input = el("textarea", { value: text || "", ariaLabel: "編輯訊息" });
-    const save = guard(() => send({ text: input.value.trim(), files: m.files || [], replace: m.id, node }));
+    const save = guard(() => send({ text: input.value.trim(), files: m.files || [], replace: m.id, after: node.previousSibling }));
     input.onkeydown = e => { if (e.key === "Escape") show(); };
-    node.replaceChildren(el("div", { className: "editing" }, input, el("div", { className: "actions" }, el("span", { className: "dim grow", textContent: "送出後，這之後的訊息會被新的回覆取代" }), btn("取消", show), btn("送出", save, "solid"))));
+    node.replaceChildren(el("div", { className: "editing" }, input, el("div", { className: "actions" }, el("span", { className: "dim grow", textContent: "會產生新的版本，原本的訊息可以再切回來" }), btn("取消", show), btn("送出", save, "solid"))));
     input.style.height = Math.min(input.scrollHeight + 4, 400) + "px"; input.focus();
   };
   show();
   if (m.id) state.last = { id: m.id, text: text || "", files: m.files || [], node };
   return node;
 }
-// Only the newest answer shows these (see .regen in the stylesheet).
-function turnTools(turn) {
-  const again = el("button", { type: "button", className: "icon-btn regen", ariaLabel: "重新產生", title: "用目前選擇的模型重新產生", onclick: guard(() => state.busy || !state.last ? null : send({ ...state.last, replace: state.last.id })) }, icon("redo"));
-  turn.append(el("div", { className: "tools" }, copyButton(() => [...turn.querySelectorAll(":scope > .md")].map(n => n.innerText).join("\n\n")), again));
+// "2/3" with arrows, when a message or an answer exists in several versions.
+function versionNav(m) {
+  if (!(m?.versions?.length > 1)) return null;
+  const at = m.versions.indexOf(m.id);
+  const go = (step, label, cls) => el("button", { type: "button", className: "icon-btn " + cls, ariaLabel: label, disabled: !m.versions[at + step], onclick: guard(async () => {
+    if (state.busy) return notice("請先等回覆完成或按停止");
+    await api(`/conversations/${state.cid}/branch`, "POST", { message_id: m.versions[at + step] });
+    await openConversation(state.cid, true);
+  }) }, icon("chevron"));
+  return el("span", { className: "versions" }, go(-1, "上一個版本", "prev"), `${at + 1}/${m.versions.length}`, go(1, "下一個版本", ""));
+}
+// Only the newest answer shows .regen (see the stylesheet).
+function turnTools(turn, first) {
+  const again = el("button", { type: "button", className: "icon-btn regen", ariaLabel: "重新產生", title: "用目前選擇的模型重新產生", onclick: guard(() => state.busy || !state.last ? null : send({ ...state.last, regenerate: state.last.id, after: state.last.node })) }, icon("redo"));
+  turn.append(el("div", { className: "tools" }, copyButton(() => [...turn.querySelectorAll(":scope > .md")].map(n => n.innerText).join("\n\n")), again, versionNav(first)));
 }
 function scroll(force) {
   if (force) state.stick = true;
@@ -155,6 +167,8 @@ function renderConversations() {
   $("conversations").replaceChildren(...nodes);
   const current = state.conversations.find(c => c.id === state.cid);
   $("title").textContent = current?.title || (state.project && !state.cid ? projectOf(state.project)?.name : "") || "";
+  $("agent-name").textContent = agentOf(state.agent)?.name || ""; $("agent-name").hidden = !agentOf(state.agent);
+  $("agents").replaceChildren(...state.agents.map(a => el("button", { type: "button", className: "nav" + (a.id === state.agent && !state.cid ? " active" : ""), onclick: guard(() => { closeSidebarOnMobile(); openAgent(a.id); }) }, icon("agent"), el("span", { className: "clip", textContent: a.name }))));
   $("share-open").hidden = $("move").hidden = !current;
   $("move").hidden ||= !state.projects.length;
   $("move").replaceChildren(el("option", { value: "", textContent: "不屬於專案" }), ...state.projects.map(p => el("option", { value: p.id, textContent: p.name })));
@@ -163,47 +177,55 @@ function renderConversations() {
 }
 async function loadConversations() { [state.conversations, state.projects] = await Promise.all([json("/conversations"), json("/projects")]); renderConversations(); }
 const closeSidebarOnMobile = () => { if (innerWidth <= 760) document.body.classList.add("collapsed"); };
-function reset() {
+function reset() { document.body.classList.remove("editing");
   closeCanvas(); setResearch(false);
-  state.seq++; state.last = null; state.cid = null; state.streaming = null; state.snapshot = ""; clearSources();
+  state.seq++; state.last = null; state.cid = null; state.streaming = null; clearSources();
   setAttachments([]); setBusy(false);
 }
 function newConversation() {
-  reset(); state.project = null;
+  reset(); state.project = state.agent = null; renderComposer();
   history.replaceState(null, "", "/");
   document.body.classList.add("fresh");
   $("messages").replaceChildren(el("div", { className: "hello" }, el("h2", { textContent: "今天想完成什麼？" })));
   loadConversations().catch(e => notice(e.message));
   $("input").focus();
 }
-async function openConversation(cid, polling) {
-  const seq = polling ? state.seq : ++state.seq;
-  const c = await json("/conversations/" + cid);
+async function openConversation(cid, keep) {
+  const seq = ++state.seq, c = await json("/conversations/" + cid);
   if (seq !== state.seq) return;
-  if (!polling && cid !== state.cid) setAttachments([]);
-  if (cid !== state.cid) { clearSources(); closeCanvas(); }
-  state.cid = cid; state.project = c.project_id; state.streaming = null;
+  document.body.classList.remove("editing");
+  if (cid !== state.cid) { setAttachments([]); clearSources(); closeCanvas(); setResearch(false); }
+  state.cid = cid; state.project = c.project_id; state.agent = c.agent_id; state.streaming = null; state.last = null;
   history.replaceState(null, "", "#" + cid);
-  const snapshot = JSON.stringify([c.messages, c.approvals, c.running]);
-  if (!polling || snapshot !== state.snapshot) {  // re-render only on change, so half-filled forms survive polling
-    state.snapshot = snapshot;
-    const nodes = [];
-    let turn = null, summarized = !c.summary_until;
-    state.last = null;
-    const open = () => turn || (nodes.push(turn = el("div", { className: "msg" })), turn);
-    for (const m of c.messages) {
-      if (!summarized && m.id > c.summary_until) { summarized = true; nodes.push(el("div", { className: "msg" }, step(icon("memory"), "以上內容已整理成摘要給 AI", markdown(c.summary)))); }
-      if (m.role === "user") { if (turn) turnTools(turn); nodes.push(userView(m)); turn = null; } else open().append(...m.blocks.map(blockView));
-    }
-    if (c.running) open().append(...c.approvals.map(approvalView), el("div", { className: "dim running", textContent: c.approvals.length ? "等待你的決定" : "處理中…" }));
-    else if (turn) turnTools(turn);
-    document.body.classList.toggle("fresh", !nodes.length);
-    $("messages").replaceChildren(...nodes);
-    setBusy(c.running);
-    scroll(!polling);
-    await loadConversations();
+  const nodes = [], top = $("messages").scrollTop;
+  let turn = null, first = null, summarized = !c.summary_until;
+  const open = () => turn || (nodes.push(turn = el("div", { className: "msg" })), turn), close = () => { if (turn) turnTools(turn, first); turn = first = null; };
+  for (const m of c.messages) {
+    if (!summarized && m.id > c.summary_until) { summarized = true; close(); nodes.push(el("div", { className: "msg" }, step(icon("memory"), "以上內容已整理成摘要給 AI", markdown(c.summary)))); }
+    if (m.role === "user") { close(); nodes.push(userView(m)); } else { first ||= m; open().append(...m.blocks.map(blockView)); }
   }
-  if (c.running) setTimeout(() => { if (seq === state.seq) openConversation(cid, true).catch(e => notice(e.message)); }, 1500);
+  if (c.stream) open(); else close();
+  document.body.classList.toggle("fresh", !nodes.length);
+  $("messages").replaceChildren(...nodes);
+  setBusy(c.running); renderComposer();
+  if (keep) $("messages").scrollTop = top; else scroll(true);
+  loadConversations().catch(e => notice(e.message));
+  if (c.stream) {
+    const res = await api(`/conversations/${cid}/stream?run=${c.stream.run}&after=${c.stream.after}`).catch(() => null);
+    if (seq !== state.seq) return;
+    if (res) listen(res, turn, cid, first).catch(e => notice(e.message)); else await openConversation(cid);  // it ended in between
+  }
+}
+// The connection broke or the server restarted. The turn goes on there, so join it again.
+async function reconnect(cid) {
+  const seq = state.seq;
+  for (let wait = 500; ; wait = Math.min(wait * 1.6, 8000)) {
+    await new Promise(r => setTimeout(r, wait));
+    if (seq !== state.seq || cid !== state.cid) return;
+    try { await fetch("/api/health").then(r => { if (!r.ok) throw 0; }); } catch { notice("連線中斷，正在重新連線…"); continue; }
+    notice("");
+    return openConversation(cid);
+  }
 }
 function setBusy(busy) {
   state.busy = busy;
@@ -215,11 +237,12 @@ function setAttachments(list) {
   $("attachments").replaceChildren(...list.map(n => el("button", { type: "button", className: "file", ariaLabel: "移除 " + n, onclick: () => setAttachments(state.attachments.filter(x => x !== n)) }, icon("file"), n, icon("x"))));
 }
 async function ensureConversation() {
-  if (!state.cid) { state.cid = (await json("/conversations", "POST", { project_id: state.project })).id; history.replaceState(null, "", "#" + state.cid); }
+  if (!state.cid) { state.cid = (await json("/conversations", "POST", { project_id: state.project, agent_id: state.agent })).id; history.replaceState(null, "", "#" + state.cid); }
   return state.cid;
 }
 
 // ---------- chat ----------
+// again: { text, files, replace | regenerate: message id, after: the node that stays above the new version }
 async function send(again) {
   const text = again ? again.text : $("input").value.trim(), files = again ? again.files : state.attachments, research = state.research;
   if (!text && !files.length) return;
@@ -227,18 +250,26 @@ async function send(again) {
   let res, cid;
   try {
     cid = await ensureConversation();
-    res = await api(`/conversations/${cid}/chat`, "POST", { text, attachments: files, replace: again?.replace, research, model: $("model").value, level: $("level").value, connectors: activeConnectors().map(c => c.id) });
+    res = await api(`/conversations/${cid}/chat`, "POST", { text, attachments: files, replace: again?.replace, regenerate: again?.regenerate, research, model: $("model").value, level: $("level").value, connectors: activeConnectors().map(c => c.id) });
   } catch (e) { setBusy(false); throw e; }
-  if (again) { while (again.node.nextSibling) again.node.nextSibling.remove(); again.node.remove(); }
+  const list = $("messages");
+  if (again) while (list.lastChild && list.lastChild !== again.after) list.lastChild.remove();
   else { $("input").value = ""; resize(); setAttachments([]); }
   setResearch(false);
-  if (document.body.classList.contains("fresh") || $("messages").querySelector(".project")) { document.body.classList.remove("fresh"); $("messages").replaceChildren(); }
-  const turn = el("div", { className: "msg" }), wait = el("div", { className: "dim running", textContent: "思考中…" });
+  if (document.body.classList.contains("fresh") || list.querySelector(".project")) { document.body.classList.remove("fresh"); list.replaceChildren(); }
+  if (!again?.regenerate) list.append(userView({ id: Number(res.headers.get("X-Message-Id")), blocks: [{ text }], files }));
+  const turn = el("div", { className: "msg" });
+  list.append(turn);
+  loadConversations().catch(() => {});
+  const finished = await listen(res, turn, cid);
+  if (again && finished && state.cid === cid && !state.busy) await openConversation(cid, true);  // now with its version numbers
+}
+// Shows the events of a turn as they arrive. Returns true when the turn ended, false when only the connection did.
+async function listen(res, turn, cid, first) {
+  const wait = el("div", { className: "dim running", textContent: "思考中…" });
   turn.append(wait);
-  $("messages").append(userView({ id: Number(res.headers.get("X-Message-Id")), blocks: [{ text }], files }), turn);
   scroll(true);
   const token = state.streaming = {};
-  loadConversations().catch(() => {});
 
   let block = null, view = null, pending = false;
   const paint = () => {
@@ -259,7 +290,9 @@ async function send(again) {
     else if (ev.type === "approval") { wait.hidden = true; wait.before(approvalView(ev)); scroll(); }
     else if (ev.type === "approval_done") { wait.hidden = false; document.querySelector(`[data-approval="${ev.id}"]`)?.remove(); }
     else if (ev.type === "usage" || ev.type === "error") { start(ev); block = null; }
+    else if (ev.type === "done") finished = true;
   };
+  let finished = false;
   try {
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
@@ -271,16 +304,21 @@ async function send(again) {
       buffer = events.pop();
       for (const e of events) if (state.streaming === token) await handle(JSON.parse(e.slice(6)));
     }
-  } finally {
-    if (state.streaming === token) { if (pending) paint(); wait.remove(); turn.querySelectorAll("[data-approval]").forEach(n => n.remove()); turnTools(turn); scroll(); state.streaming = null; setBusy(false); }
-  }
+  } catch { /* the connection broke; handled below */ }
+  if (state.streaming !== token) return false;
+  if (pending) paint();
+  wait.remove(); turn.querySelectorAll("[data-approval]").forEach(n => n.remove());
+  state.streaming = null;
+  if (!finished) { reconnect(cid).catch(e => notice(e.message)); return false; }
+  turnTools(turn, first); scroll(); setBusy(false);
+  return true;
 }
 const submit = guard(async () => { if (state.busy) { if (state.cid) await api(`/conversations/${state.cid}/stop`, "POST"); } else await send(); });
 function resize() { const i = $("input"); i.style.height = "auto"; i.style.height = i.scrollHeight + "px"; }
 
 // ---------- composer menu ----------
 const usable = () => (state.connectors?.connected || []).filter(c => c.status === "connected");
-const activeConnectors = () => usable().filter(c => !state.off.has(c.id));
+const activeConnectors = () => usable().filter(c => agentOf(state.agent) ? agentOf(state.agent).connectors.includes(c.id) : !state.off.has(c.id));
 function renderComposer() {
   $("active-connectors").replaceChildren(...activeConnectors().map(c => el("span", { title: c.name + " 已開啟" }, logo(c, true))));
 }
@@ -291,7 +329,7 @@ function toggleMenu(open = $("plus-menu").hidden) {
   $("plus-menu").replaceChildren(
     el("button", { type: "button", className: "nav", onclick: () => { toggleMenu(false); $("file").click(); } }, icon("clip"), "上傳檔案"),
     el("button", { type: "button", className: "nav", onclick: () => { toggleMenu(false); setResearch(!state.research); $("input").focus(); } }, icon("search"), "深入研究", el("span", { className: "dim", textContent: "較久、較完整" })), el("hr"),
-    ...usable().map(c => el("label", { className: "nav toggle" }, logo(c, true), c.name, el("input", { type: "checkbox", role: "switch", checked: !state.off.has(c.id), onchange: e => {
+    ...(agentOf(state.agent) ? [] : usable()).map(c => el("label", { className: "nav toggle" }, logo(c, true), c.name, el("input", { type: "checkbox", role: "switch", checked: !state.off.has(c.id), onchange: e => {
       e.target.checked ? state.off.delete(c.id) : state.off.add(c.id);
       localStorage.off = JSON.stringify([...state.off]); renderComposer();
     } }))),
@@ -407,8 +445,8 @@ async function extensionsPane() {
   pane(el("h2", { textContent: "技能與外掛" }), el("p", { className: "dim", textContent: "技能教 AI 怎麼做事，外掛給 AI 新的計算或公開 API。在對話中描述需求即可建立，由你核准後生效。需要登入的服務請用連接器。" }),
     el("div", { className: "actions" }, ask("用對話建立技能", "建立一個技能："), ask("用對話建立外掛", "建立一個外掛：")), state.extensions.map(e => extensionCard(e.id)));
 }
-function uploader(project, refresh) {
-  const query = project ? "?project_id=" + project : "";
+function uploader(scope, refresh) {
+  const query = scope ? "?" + scope : "";
   return async () => {
   const list = await json("/documents" + query), input = el("input", { type: "file", multiple: true, hidden: true, accept: ".pdf,.docx,.xlsx,.txt,.md,.csv,.json,.html,.htm" });
   const upload = btn("上傳文件", () => input.click(), "solid");
@@ -423,7 +461,7 @@ function uploader(project, refresh) {
     el("span", { className: "pill " + status[d.status][1], textContent: status[d.status][0] }),
     d.status === "failed" ? btn("重試", guard(async () => { await api(`/documents/${d.id}/retry`, "POST"); await refresh(); })) : null,
     el("button", { type: "button", className: "icon-btn", ariaLabel: "刪除 " + d.name, onclick: guard(async () => { if (confirm(`從知識庫刪除「${d.name}」？`)) { await api("/documents/" + d.id, "DELETE"); await refresh(); } }) }, icon("trash")))));
-  table.dataset.docs = project || "all";
+  table.dataset.docs = scope || "all";
   if (list.some(d => d.status === "processing")) setTimeout(() => { if (table.isConnected) refresh().catch(e => notice(e.message)); }, 1500);
   return [el("div", { className: "actions" }, upload, input), el("h4"), list.length ? table : null];
   };
@@ -433,18 +471,18 @@ async function knowledgePane() {
     await uploader(null, knowledgePane)());
 }
 async function memoryPane() {
-  const [list, { text }] = await Promise.all([json("/memories"), json("/instructions")]);
+  const [list, { text }, me] = await Promise.all([json("/memories"), json("/instructions"), json("/me")]);
   const input = el("textarea", { value: text, rows: 6, maxLength: 8000, placeholder: "例如：我是後端工程師，回答請先講結論，程式範例用 Python。" });
   const save = btn("儲存", guard(async () => { await api("/instructions", "PUT", { text: input.value }); save.textContent = "已儲存"; setTimeout(() => save.textContent = "儲存", 1500); }), "solid");
-  pane(el("h2", { textContent: "個人化" }), el("label", { className: "field" }, "自訂指示：每個對話都會遵守", input), el("div", { className: "actions" }, save), el("h4", { textContent: "記憶" }), el("p", { className: "dim", textContent: "AI 記住的事，會帶進每個對話。" }), el("h4"),
+  pane(el("h2", { textContent: "個人化" }), accountView(me), el("label", { className: "field" }, "自訂指示：每個對話都會遵守", input), el("div", { className: "actions" }, save), el("h4", { textContent: "記憶" }), el("p", { className: "dim", textContent: "AI 記住的事，會帶進每個對話。" }), el("h4"),
     list.length ? el("div", { className: "list" }, list.map(m => el("div", { className: "row" }, el("div", { className: "text", textContent: m.text }),
       el("button", { type: "button", className: "icon-btn", ariaLabel: "刪除記憶", onclick: guard(async () => { await api("/memories/" + m.id, "DELETE"); await memoryPane(); }) }, icon("trash")))))
       : el("p", { className: "dim", textContent: "還沒有記憶。在對話中說「記住我喜歡簡短的回答」就會加入。" }));
 }
 
 // ---------- start ----------
-function fillLevels() {
-  const levels = state.config.models[$("model").value].levels, want = localStorage.level || "low";
+function fillLevels(want = localStorage.level || "low") {
+  const levels = state.config.models[$("model").value].levels;
   $("level").replaceChildren(...levels.map(l => el("option", { value: l, textContent: LEVELS[l] || l })));
   $("level").value = levels.includes(want) ? want : levels[0];
 }
@@ -456,8 +494,9 @@ const init = guard(async () => {
   fillLevels();
   await Promise.all([loadExtensions(), loadConnectors()]);
   const hash = location.hash.slice(1);
-  await loadConversations();
-  if (/^[0-9a-f]{32}$/.test(hash)) await openConversation(hash).catch(newConversation); else if (hash.startsWith("project=") && projectOf(hash.slice(8))) await openProject(hash.slice(8)); else newConversation();
+  await loadAgents(); await loadConversations();
+  if (hash === "welcome" && sessionStorage.returnTo) { const back = sessionStorage.returnTo; delete sessionStorage.returnTo; if (/^\/(share\.html)?#./.test(back)) { location.href = back; if (back.startsWith("/#")) location.reload(); return; } }
+  if (/^[0-9a-f]{32}$/.test(hash)) await openConversation(hash).catch(newConversation); else if (hash.startsWith("project=") && projectOf(hash.slice(8))) await openProject(hash.slice(8)); else if (hash.startsWith("agent=") && agentOf(hash.slice(6))) openAgent(hash.slice(6)); else newConversation();
   if (hash.startsWith("connected=")) { await openSettings("connectors"); if (hash !== "connected=ok") notice("授權沒有完成，請再試一次。"); }
   else if (!state.config.has_key) notice("找不到 GEMINI_API_KEY，請檢查 .env");
   else if (!state.config.sandbox) notice("沙盒未就緒，無法執行程式碼");

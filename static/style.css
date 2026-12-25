@@ -165,7 +165,7 @@ button.row { width:100%; text-align:left; } button.row:hover { background:var(--
 
 .field textarea, .editing textarea { display:block; width:100%; margin-top:4px; border:1px solid var(--line); border-radius:8px; background:var(--raised); padding:9px 11px; resize:vertical; }
 .group { display:flex; align-items:center; } .group .icon-btn { margin-left:auto; width:24px; height:24px; } .group .icon-btn svg { width:15px; height:15px; }
-#projects { max-height:22vh; overflow-y:auto; flex:none; } #projects .active { background:var(--hover); }
+#projects, #agents { max-height:16vh; overflow-y:auto; flex:none; } #projects .active, #agents .active { background:var(--hover); }
 .clip { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #move { border:0; background:none; color:var(--dim); font-size:13px; max-width:150px; margin-left:auto; border-radius:8px; padding:4px; }
 #status:not(:empty) ~ #move { margin-left:0; }
@@ -188,3 +188,9 @@ button.row { width:100%; text-align:left; } button.row:hover { background:var(--
 .page { padding:16px 28px 40px; }
 @media (max-width:1000px) { #canvas { position:fixed; inset:0; width:auto; z-index:8; } }
 body.shared { display:block; height:auto; } #shared { max-width:760px; margin:0 auto; padding:40px 20px; } #shared h1 { font-size:24px; font-weight:600; } #shared .msg { margin-top:24px; }
+.versions { display:inline-flex; align-items:center; font-size:12px; color:var(--dim); font-variant-numeric:tabular-nums; } .versions .icon-btn { width:22px; } .versions .prev svg { transform:rotate(180deg); }
+.checks { display:grid; grid-template-columns:repeat(auto-fill,minmax(190px,1fr)); gap:6px 14px; font-size:14px; } .checks input { margin:0 8px 0 0; }
+.pair { display:grid; grid-template-columns:1fr 1fr; gap:14px; } .actions.center { justify-content:center; }
+body.editing #composer { display:none; }
+body.login { display:grid; place-items:center; background:var(--side); } .login main { flex:none; width:min(380px,92vw); padding:34px 30px; text-align:center; }
+.login h1 { font-size:22px; font-weight:600; } #providers { display:grid; gap:10px; margin:22px 0 14px; } #providers .btn { padding:10px; font-size:15px; } #providers img { width:18px; height:18px; }

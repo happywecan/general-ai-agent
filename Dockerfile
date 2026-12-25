@@ -17,4 +17,5 @@ COPY static ./static
 RUN useradd --uid 10001 --no-create-home agent && mkdir /data && chown agent /data
 USER agent
 ENV DATA_DIR=/data
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Open streams would otherwise hold up a stop until Docker kills the process.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "3"]

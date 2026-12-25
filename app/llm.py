@@ -1,11 +1,10 @@
 """The only module that talks to Gemini. Swap this file to support another provider."""
-from datetime import datetime
 from functools import lru_cache
 
 from google import genai
 from google.genai import types as T
 
-from . import config, telemetry
+from . import clock, config, telemetry
 
 
 @lru_cache(maxsize=1)
@@ -24,7 +23,7 @@ async def stream(model, level, system, contents, declarations, force=None):
     """force: name of a tool the model must call now."""
     cfg = T.GenerateContentConfig(
         system_instruction=system,
-        tools=[T.Tool(function_declarations=declarations)],
+        tools=[T.Tool(function_declarations=declarations)] if declarations else None,
         automatic_function_calling=T.AutomaticFunctionCallingConfig(disable=True),
         tool_config=T.ToolConfig(function_calling_config=T.FunctionCallingConfig(
             mode="ANY", allowed_function_names=[force])) if force else None,
@@ -71,7 +70,7 @@ async def google_search(ctx, query):
     model = config.SEARCH_MODEL
     with _chat_span(model):
         r = await client().aio.models.generate_content(
-            model=model, contents=SEARCH_PROMPT.format(now=datetime.now().astimezone(), query=query),
+            model=model, contents=SEARCH_PROMPT.format(now=clock.now(), query=query),
             config=T.GenerateContentConfig(tools=[T.Tool(google_search=T.GoogleSearch())]))
     _bill(ctx, model, r)
     return r

@@ -13,7 +13,7 @@ def launch(row) -> str:
     """Runs in the schedule's own conversation, so results stay together."""
     cid = row["conversation_id"]
     if not cid:
-        cid = db.create_conversation(row["title"], row["project_id"])["id"]
+        cid = db.create_conversation(row["user_id"], row["title"], row["project_id"], row["agent_id"])["id"]
     model = row["model"] if row["model"] in config.MODELS else config.DEFAULT_MODEL
     levels = config.MODELS[model]["levels"]
     turns.start(cid, row["prompt"], model=model, level=row["level"] if row["level"] in levels else levels[0],

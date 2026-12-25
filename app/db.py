@@ -86,80 +86,91 @@ def run(sql, *args) -> int:
 
 
 # --- conversations -------------------------------------------------------
-def create_conversation(title="新對話", project_id=None):
-    return one("INSERT INTO conversations (id, title, project_id) VALUES (%s, %s, %s) RETURNING *",
-               uuid.uuid4().hex, title, project_id)
+def create_conversation(uid, title="新對話", project_id=None, agent_id=None):
+    return one("INSERT INTO conversations (id, user_id, title, project_id, agent_id) VALUES (%s, %s, %s, %s, %s) "
+               "RETURNING *", uuid.uuid4().hex, uid, title, project_id, agent_id)
 
 
 def get_conversation(cid):
+    """For code that already knows the conversation is allowed. Endpoints check the owner first."""
     return one("SELECT * FROM conversations WHERE id=%s", cid)
 
 
-def add_messages(cid, items):
-    """items: [(role, content_dict, ui_dict)], written atomically so that a tool call is
-    never stored without its result (Gemini rejects such a history)."""
+def add_messages(cid, items, final=False):
+    """items: [(role, content_dict, ui_dict)], appended below the current leaf. Written atomically so that a tool
+    call is never stored without its result (Gemini rejects such a history), and together with the progress of
+    the run: final=True ends it."""
     with connection() as c:
-        ids = [c.execute("INSERT INTO messages (conversation_id, role, content, ui) VALUES (%s, %s, %s, %s) RETURNING id",
-                         (cid, r, dumps(m), dumps(u))).fetchone()["id"] for r, m, u in items]
-        c.execute("UPDATE conversations SET updated=now() WHERE id=%s", (cid,))
+        leaf = c.execute("SELECT leaf_id FROM conversations WHERE id=%s FOR UPDATE", (cid,)).fetchone()["leaf_id"]
+        ids = []
+        for role, content, ui in items:
+            leaf = c.execute("INSERT INTO messages (conversation_id, parent_id, role, content, ui) "
+                             "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                             (cid, leaf, role, dumps(content), dumps(ui))).fetchone()["id"]
+            ids.append(leaf)
+        c.execute("UPDATE conversations SET updated=now(), leaf_id=%s WHERE id=%s", (leaf, cid))
+        c.execute("DELETE FROM runs WHERE conversation_id=%s" if final else
+                  "UPDATE runs SET checkpoint=NULL WHERE conversation_id=%s", (cid,))
     return ids
 
 
 def get_messages(cid):
-    return rows("SELECT * FROM messages WHERE conversation_id=%s AND replaced IS NULL ORDER BY id", cid)
+    """The visible path, oldest first. A parent always has a smaller id than its children."""
+    return rows("""
+        WITH RECURSIVE path AS (
+          SELECT m.* FROM messages m JOIN conversations c ON m.id = c.leaf_id WHERE c.id = %s
+          UNION ALL SELECT m.* FROM messages m JOIN path p ON m.id = p.parent_id)
+        SELECT * FROM path ORDER BY id""", cid)
 
 
-def replace_from(cid, message_id):
-    """Hides a user message and everything after it. A summary that covered any of it is rebuilt later."""
-    with connection() as c:
-        if not c.execute("SELECT 1 FROM messages WHERE conversation_id=%s AND id=%s AND role='user' AND replaced IS NULL",
-                         (cid, message_id)).fetchone():
-            raise ValueError("message not found")
-        c.execute("UPDATE messages SET replaced=now() WHERE conversation_id=%s AND id>=%s AND replaced IS NULL",
-                  (cid, message_id))
-        c.execute("UPDATE conversations SET summary='', summary_until=0 WHERE id=%s AND summary_until>=%s",
-                  (cid, message_id))
+def branches(cid) -> dict[int, list[int]]:
+    """{message id: all versions at that point} for every message that has more than one."""
+    found = rows("SELECT array_agg(id ORDER BY id) AS ids FROM messages WHERE conversation_id=%s "
+                 "GROUP BY parent_id HAVING count(*) > 1", cid)
+    return {i: r["ids"] for r in found for i in r["ids"]}
 
 
-# --- settings and projects -----------------------------------------------
-def get_setting(key, default=""):
-    found = one("SELECT value FROM settings WHERE key=%s", key)
-    return found["value"] if found else default
+def set_leaf(cid, message_id):
+    run("UPDATE conversations SET leaf_id=%s WHERE id=%s", message_id, cid)
 
 
-def set_setting(key, value):
-    run("INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value=excluded.value", key, value)
+def show_branch(cid, message_id) -> bool:
+    """Shows the path through this message, down to its newest end."""
+    leaf = one("""
+        WITH RECURSIVE down AS (
+          SELECT id FROM messages WHERE id = %s AND conversation_id = %s
+          UNION ALL SELECT (SELECT max(m.id) FROM messages m WHERE m.parent_id = d.id) FROM down d WHERE d.id IS NOT NULL)
+        SELECT max(id) AS id FROM down""", message_id, cid)["id"]
+    if leaf:
+        set_leaf(cid, leaf)
+    return leaf is not None
 
 
-def get_project(pid):
-    return one("SELECT * FROM projects WHERE id=%s", pid)
+# --- projects ------------------------------------------------------------
+def get_project(uid, pid):
+    return one("SELECT * FROM projects WHERE id=%s AND user_id=%s", pid, uid)
 
 
 # --- memories ------------------------------------------------------------
-def list_memories():
-    return rows("SELECT id, text FROM memories ORDER BY id")
+def list_memories(uid):
+    return rows("SELECT id, text FROM memories WHERE user_id=%s ORDER BY id", uid)
 
 
-def add_memory(text):
-    run("INSERT INTO memories (text) VALUES (%s) ON CONFLICT DO NOTHING", text)
-    return one("SELECT id, text FROM memories WHERE text=%s", clean(text))
+def add_memory(uid, text):
+    run("INSERT INTO memories (user_id, text) VALUES (%s, %s) ON CONFLICT DO NOTHING", uid, text)
+    return one("SELECT id, text FROM memories WHERE user_id=%s AND text=%s", uid, text)
 
 
 # --- extensions ----------------------------------------------------------
-def list_extensions(status=None):
-    if status:
-        return rows("SELECT * FROM extensions WHERE status=%s ORDER BY created, id", status)
-    return rows("SELECT * FROM extensions ORDER BY created, id")
+def list_extensions(uid, status=None):
+    return rows("SELECT * FROM extensions WHERE user_id=%s AND (%s::text IS NULL OR status=%s) ORDER BY created, id",
+                uid, status, status)
 
 
-def get_extension(eid):
-    return one("SELECT * FROM extensions WHERE id=%s", eid)
-
-
-def add_extension(kind, name, description, spec, status="draft"):
+def add_extension(uid, kind, name, description, spec, status="draft"):
     try:
-        return one("INSERT INTO extensions (id, kind, name, description, spec, status) "
-                   "VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
-                   uuid.uuid4().hex, kind, name, description, dumps(spec), status)
+        return one("INSERT INTO extensions (id, user_id, kind, name, description, spec, status) "
+                   "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *",
+                   uuid.uuid4().hex, uid, kind, name, description, dumps(spec), status)
     except psycopg.errors.UniqueViolation:
         raise ValueError(f"name '{name}' already exists; pick another name") from None

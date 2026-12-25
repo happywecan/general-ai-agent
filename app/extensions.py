@@ -25,11 +25,11 @@ def _common(name, description):
         raise ValueError("description must be 5-500 characters")
 
 
-def propose_skill(name, description, instructions):
+def propose_skill(uid, name, description, instructions):
     _common(name, description)
     if not 10 <= len(instructions or "") <= 20_000:
         raise ValueError("instructions must be 10-20000 characters")
-    return db.add_extension("skill", name, description, {"instructions": instructions})
+    return db.add_extension(uid, "skill", name, description, {"instructions": instructions})
 
 
 def parse_schema(text):
@@ -63,10 +63,10 @@ def check_template(url, schema):
     safe_http.check_url(re.sub(r"{\w+}", "x", url))
 
 
-async def propose_plugin(cid, name, description, runtime, parameters_json, source, test_args_json):
+async def propose_plugin(uid, cid, name, description, runtime, parameters_json, source, test_args_json):
     """Validates and test-runs a plugin before a human is asked to approve it."""
     _common(name, description)
-    if db.one("SELECT 1 FROM extensions WHERE name=%s", name):
+    if db.one("SELECT 1 FROM extensions WHERE name=%s AND user_id=%s", name, uid):
         raise ValueError(f"name '{name}' already exists; pick another name")
     if not source or len(source) > 20_000:
         raise ValueError("source must be 1-20000 characters")
@@ -87,7 +87,7 @@ async def propose_plugin(cid, name, description, runtime, parameters_json, sourc
             raise ValueError(f"plugin test run failed: {test['stderr'][-1500:]}")
     else:
         raise ValueError("runtime must be 'python' or 'http'")
-    return db.add_extension("plugin", name, description, spec), test
+    return db.add_extension(uid, "plugin", name, description, spec), test
 
 
 async def run_plugin(cid, spec, args):

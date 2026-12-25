@@ -1,0 +1,25 @@
+# Real model calls cost money and vary, so this is started by hand: before changing prompts, tools or the model.
+# Needs the repository secret GEMINI_API_KEY.
+name: Evals
+on:
+  workflow_dispatch:
+    inputs:
+      model: { description: Model, default: gemini-3.1-flash-lite, type: string }
+
+permissions: { contents: read }
+
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --frozen
+      - run: docker build -q -t general-ai-agent-sandbox sandbox
+      - run: docker compose -f compose.test.yaml up -d --wait
+      - run: uv run python -m evals.run --model "$MODEL"
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL: ${{ inputs.model }}

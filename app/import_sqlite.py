@@ -24,6 +24,8 @@ def run():
                     continue
                 found = [dict(r) for r in old.execute(f"SELECT * FROM {table} ORDER BY rowid")]  # noqa: S608
                 for row in found:
+                    if table != "messages":
+                        row["user_id"] = "local"
                     for key in ("created", "updated"):
                         if key in row:
                             row[key] = datetime.fromtimestamp(row[key], UTC)
@@ -34,6 +36,9 @@ def run():
                     c.execute(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "  # noqa: S608
                               f"(SELECT max(id) FROM {table}))")
                 counts[table] = len(found)
+            c.execute("UPDATE messages m SET parent_id=(SELECT max(p.id) FROM messages p "
+                      "WHERE p.conversation_id=m.conversation_id AND p.id < m.id)")
+            c.execute("UPDATE conversations c SET leaf_id=(SELECT max(id) FROM messages WHERE conversation_id=c.id)")
     finally:
         old.close()
     path.rename(path.with_name("agent.db.migrated"))

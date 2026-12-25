@@ -4,6 +4,7 @@ import time
 
 from . import (
     approvals,
+    clock,
     config,
     connectors,
     db,
@@ -67,30 +68,30 @@ async def save_memory(ctx, text):
     text = text.strip()
     if not 2 <= len(text) <= 500:
         raise ValueError("memory must be 2-500 characters")
-    if len(db.list_memories()) >= 200:
+    if len(db.list_memories(ctx.user_id)) >= 200:
         raise ValueError("memory is full; delete something first")
-    return {"saved": db.add_memory(text)}, {}
+    return {"saved": db.add_memory(ctx.user_id, text)}, {}
 
 
 async def delete_memory(ctx, memory_id):
-    return {"deleted": db.run("DELETE FROM memories WHERE id=%s", int(memory_id)) > 0}, {}
+    return {"deleted": db.run("DELETE FROM memories WHERE id=%s AND user_id=%s", int(memory_id), ctx.user_id) > 0}, {}
 
 
 async def load_skill(ctx, name):
-    for e in db.list_extensions("enabled"):
+    for e in db.list_extensions(ctx.user_id, "enabled"):
         if e["kind"] == "skill" and e["name"] == name:
             return {"instructions": e["spec"]["instructions"]}, {}
     raise ValueError("no enabled skill with that name")
 
 
 async def create_skill(ctx, name, description, instructions):
-    e = extensions.propose_skill(name, description, instructions)
+    e = extensions.propose_skill(ctx.user_id, name, description, instructions)
     return {"status": "waiting for the user's approval in the UI"}, {"extension_id": e["id"]}
 
 
 async def create_plugin(ctx, name, description, runtime, parameters_json, source, test_args_json):
     e, test = await extensions.propose_plugin(
-        ctx.cid, name, description, runtime, parameters_json, source, test_args_json)
+        ctx.user_id, ctx.cid, name, description, runtime, parameters_json, source, test_args_json)
     return {"status": "waiting for the user's approval in the UI", "test_run": test}, {"extension_id": e["id"]}
 
 
@@ -113,7 +114,7 @@ async def read_url(ctx, url):
 
 
 async def search_knowledge(ctx, query):
-    found = await knowledge.search(query, ctx.project_id)
+    found = await knowledge.search(ctx.user_id, query, ctx.project_id, ctx.agent_id)
     ctx.private = True  # the user's own documents
     sources = [{"ref": f"K{r['id']}", "title": r["name"], "page": r["page"], "text": r["text"]} for r in found]
     return {"note": CITE, "results": [{k: v for k, v in s.items() if v is not None} for s in sources]}, \
@@ -164,22 +165,26 @@ async def edit_document(ctx, filename, old_text, new_text):
     return {"saved": name}, {"files": [name], "preview": name}
 
 
-async def create_schedule(ctx, title, prompt, first_run, repeat):
-    ready = schedules.prepare(title, prompt, first_run, repeat)
+async def create_schedule(ctx, title, prompt, repeat, time_of_day, start_date=""):
+    # The model only understands the wish. Which day comes next is arithmetic, and models get that wrong.
+    if not start_date and repeat in ("weekly", "monthly"):
+        raise ValueError("start_date is required for weekly and monthly: it sets the weekday or the day of the month")
+    first = f"{start_date or clock.now().date()}T{time_of_day}"
+    ready = schedules.prepare(ctx.user_id, title, prompt, first, repeat, roll=not start_date)
     shown = {"title": ready["title"], "prompt": ready["prompt"], "repeat": repeat, "next_run": ready["next_run"].isoformat()}
     if (await approvals.ask(ctx, name="create_schedule", args=shown, reason="schedule"))["decision"] == "deny":
         return {"error": "The user declined this schedule. Do not retry it."}, {"declined": True}
-    row = schedules.create(ready, ctx.model, ctx.level, ctx.connector_ids, ctx.project_id)
-    return {"created": row["id"], "next_run": shown["next_run"]}, {}
+    row = schedules.create(ctx.user_id, ready, ctx.model, ctx.level, ctx.connector_ids, ctx.project_id, ctx.agent_id)
+    return {"created": row["id"], "next_run": shown["next_run"], "status": "active, already approved by the user"}, {}
 
 
 async def list_schedules(ctx):
     return {"schedules": [{"id": r["id"], "title": r["title"], "repeat": r["repeat"], "enabled": r["enabled"],
-                           "next_run": r["next_run"].astimezone().isoformat()} for r in schedules.rows()]}, {}
+                           "next_run": r["next_run"].astimezone().isoformat()} for r in schedules.rows(ctx.user_id)]}, {}
 
 
 async def stop_schedule(ctx, schedule_id):
-    if not schedules.set_enabled(schedule_id, False):
+    if not schedules.set_enabled(ctx.user_id, schedule_id, False):
         raise ValueError("no schedule with that id; call list_schedules")
     return {"stopped": schedule_id, "note": "The user can switch it on again in the schedules panel."}, {}
 
@@ -221,12 +226,13 @@ BUILTIN = {
                       obj(["filename", "old_text", "new_text"], filename=s("Existing file name"),
                           old_text=s("Exact text to replace, must occur exactly once"), new_text=s("Replacement"))),
     "create_schedule": (create_schedule, "Propose a task that runs by itself later or repeatedly, such as a daily news "
-                        "summary or a reminder. The user approves it in the UI.",
-                        obj(["title", "prompt", "first_run", "repeat"], title=s("Short name"),
+                        "summary or a reminder. Returns after the user decided; if created, it is active.",
+                        obj(["title", "prompt", "repeat", "time_of_day"], title=s("Short name"),
                             prompt=s("Complete instructions for the future run, understandable without this chat"),
-                            first_run=s("Local date and time of the first run, such as 2026-12-25T08:00. Use the "
-                                        "nearest one after now: today, if that time is still to come"),
-                            repeat=s("How often", enum=list(schedules.REPEAT)))),
+                            repeat=s("How often", enum=list(schedules.REPEAT)),
+                            time_of_day=s("Local time, 24 hours, such as 08:00", pattern="^[0-2][0-9]:[0-5][0-9]$"),
+                            start_date=s("Date such as 2026-12-25. Only when the user names a day or date, or for weekly "
+                                         "and monthly. Otherwise leave it out: the next possible time is used"))),
     "list_schedules": (list_schedules, "List the user's scheduled tasks.", obj([])),
     "stop_schedule": (stop_schedule, "Switch off a scheduled task the user wants stopped.",
                       obj(["schedule_id"], schedule_id=s("Id from list_schedules"))),
@@ -255,11 +261,32 @@ BUILTIN = {
 }
 
 
-def declarations(enabled, connected, has_knowledge=False):
+# What an agent can be given. search_knowledge follows from the documents, connectors are chosen one by one.
+GROUPS = {
+    "web": ["web_search", "read_url", "deep_research"], "python": ["run_python"], "images": ["generate_image"],
+    "files": ["write_document", "read_document", "edit_document"], "memory": ["save_memory", "delete_memory"],
+    "schedules": ["create_schedule", "list_schedules", "stop_schedule"], "extensions": ["load_skill"],
+    "build": ["create_skill", "create_plugin"]}
+GROUP_OF = {name: group for group, names in GROUPS.items() for name in names}
+
+# Safe to run again after a restart: they only read, or doing it twice gives the same result.
+REPEATABLE = {"web_search", "read_url", "deep_research", "search_knowledge", "run_python", "save_memory", "load_skill",
+              "write_document", "read_document", "list_schedules", "stop_schedule"}
+
+
+def permitted(groups, name) -> bool:
+    """groups: None = everything, or the groups an agent was given."""
+    if groups is None or name == "search_knowledge":
+        return True
+    group = "extensions" if name.startswith(extensions.PREFIX) else GROUP_OF.get(name)
+    return group is None or group in groups  # connector tools have no group
+
+
+def declarations(enabled, connected, has_knowledge=False, groups=None):
     out = [llm.declare(n, d, schema) for n, (_, d, schema) in BUILTIN.items()
-           if n != "search_knowledge" or has_knowledge]
+           if (n != "search_knowledge" or has_knowledge) and permitted(groups, n)]
     out += [llm.declare(extensions.PREFIX + e["name"], e["description"], e["spec"]["parameters"])
-            for e in enabled if e["kind"] == "plugin"]
+            for e in enabled if e["kind"] == "plugin" and permitted(groups, extensions.PREFIX)]
     out += [llm.declare(n, t["description"], t["schema"]) for n, (_, t) in connected.items()]
     return out
 
@@ -286,17 +313,18 @@ async def execute(ctx, name, args, call_id=None):
 async def _execute(ctx, name, args):
     """Never raises for tool problems: the model gets the error and can correct itself."""
     try:
+        if not permitted(ctx.groups, name):
+            raise ValueError(f"this agent may not use {name}")
         if name in BUILTIN:
             fn, _, schema = BUILTIN[name]
             extensions.validate_args(schema, args)
             result, ui = await fn(ctx, **args)
         elif name.startswith(extensions.PREFIX):
             # Re-read status now: the user may have disabled it mid-conversation.
-            e = db.one("SELECT id FROM extensions WHERE kind='plugin' AND status='enabled' AND name=%s",
-                       name.removeprefix(extensions.PREFIX))
+            e = db.one("SELECT * FROM extensions WHERE kind='plugin' AND status='enabled' AND name=%s AND user_id=%s",
+                       name.removeprefix(extensions.PREFIX), ctx.user_id)
             if not e:
                 raise ValueError("plugin is not enabled")
-            e = db.get_extension(e["id"])
             # Once private data from a connector is in this chat, a web request could carry it out.
             if e["spec"]["runtime"] == "http" and ctx.private:
                 answer = await approvals.ask(ctx, name=e["name"], args=args, reason="private_data")
