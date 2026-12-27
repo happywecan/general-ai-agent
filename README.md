@@ -103,6 +103,18 @@ Notion、Linear 不用設定。GitHub 和 Google Drive 需要管理者先登記�
 | Notion、Linear | OAuth（自動註冊） | 無 |
 | DeepWiki、Microsoft Learn | 不需登入 | 無 |
 | 自訂 MCP server | OAuth、token 或不需登入 | HTTPS 網址 |
+| 本機的 MCP server | token 或不需登入 | 管理者把完整網址加入 `LOCAL_MCP_URLS` |
+
+### 連接本機的 MCP server
+
+連接器預設只能連公開的 HTTPS 網址。要連同一台電腦上的服務，在 `.env` 寫出完整網址再重啟，例如 [mini-smart-factory](https://github.com/happywecan/mini-smart-factory) 的唯讀查詢：
+
+```
+LOCAL_MCP_URLS=http://host.docker.internal:8100/mcp
+```
+
+然後到「連接器 → 自訂」填入同一個網址，登入方式選「不需登入」。網址必須完全相同，換 port 或路徑都會被擋；外掛與讀取網頁不受這個設定影響。
+所有登入的使用者都能連到列出的服務，所以只列你願意讓每個人使用的。`host.docker.internal` 適用於 Docker Desktop。
 
 模型仍然用 function calling 選工具；MCP 負責讓平台找到並呼叫外部服務的工具。
 協定與 OAuth 使用官方 Python SDK（`mcp` 2.x，規格 2026-07-28，相容舊版 server）。

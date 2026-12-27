@@ -25,6 +25,9 @@ GOOGLE_METADATA_URL = "https://accounts.google.com/.well-known/openid-configurat
 # OAuth apps registered once by the administrator, so that users connect with one click.
 GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "").strip()
 GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET", "").strip()
+# MCP servers on this machine or the internal network that connectors may use although their address is not public.
+# Only the administrator can name them, as exact URLs. Plugins and web pages stay blocked.
+LOCAL_MCP_URLS = frozenset(u.strip() for u in os.getenv("LOCAL_MCP_URLS", "").split(",") if u.strip())
 GOOGLE_DRIVE = os.getenv("GOOGLE_DRIVE", "").strip().lower() == "true"  # the login client is also prepared for Drive
 MICROSOFT_CLIENT_ID = os.getenv("MICROSOFT_CLIENT_ID", "").strip()
 MICROSOFT_CLIENT_SECRET = os.getenv("MICROSOFT_CLIENT_SECRET", "").strip()

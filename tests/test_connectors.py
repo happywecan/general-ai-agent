@@ -1,8 +1,12 @@
 """Runs a real MCP server in-process, so protocol behaviour is tested, not mocked."""
 import asyncio
 import json
+import socket
+import threading
+import time
 
 import pytest
+import uvicorn
 from google.genai import types as T
 from mcp import Client
 from mcp.server import MCPServer
@@ -191,6 +195,61 @@ async def test_guarded_transport_blocks_private_hosts():
         for url in ("https://localhost/", "https://169.254.169.254/", "http://example.com/"):
             with pytest.raises(safe_http.BlockedURL):
                 await http.get(url)
+
+
+# --- MCP servers on this machine -------------------------------------------
+@pytest.fixture
+def local_mcp():
+    """A real MCP server on a loopback port, reached over HTTP."""
+    s = MCPServer("Local")
+
+    @s.tool(annotations=ToolAnnotations(read_only_hint=True))
+    def ping() -> str:
+        """Answers."""
+        return "pong"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    web = uvicorn.Server(uvicorn.Config(s.streamable_http_app(stateless_http=True, json_response=True), port=port, log_config=None))
+    thread = threading.Thread(target=web.run, daemon=True)
+    thread.start()
+    while not web.started:
+        time.sleep(0.02)
+    yield f"http://127.0.0.1:{port}/mcp"
+    web.should_exit = True
+    thread.join(5)
+
+
+def add_local(client, url):
+    return client.post("/api/connectors", json={"catalog": "", "auth": "none", "name": "Fab", "url": url})
+
+
+def test_local_server_works_only_when_the_administrator_lists_it(client, local_mcp, monkeypatch):
+    r = add_local(client, local_mcp)
+    assert r.status_code == 400 and "LOCAL_MCP_URLS" in r.json()["detail"] and not connectors.rows("local")
+    monkeypatch.setattr(config, "LOCAL_MCP_URLS", frozenset({local_mcp}))
+    made = add_local(client, local_mcp)
+    assert made.status_code == 200, made.text
+    assert [(t["name"], t["policy"]) for t in made.json()["tools"]] == [("ping", "ask")]  # still asks first
+    auto_answer(monkeypatch, "once")
+    script(monkeypatch, [chunk(call("fab__ping"))], [chunk(T.Part(text="ok"))])
+    events = chat(client, new(client), connectors=[made.json()["id"]])
+    assert next(e for e in events if e["type"] == "tool_end")["result"] == {"content": "pong"}
+    monkeypatch.setattr(config, "LOCAL_MCP_URLS", frozenset())  # removing it from .env cuts an existing connector off
+    assert client.post(f"/api/connectors/{made.json()['id']}/refresh").status_code == 400
+
+
+async def test_listing_a_local_url_opens_nothing_else(local_mcp, monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_MCP_URLS", frozenset({local_mcp}))
+    async with safe_http.client(config.LOCAL_MCP_URLS) as http:
+        for url in (local_mcp + "/x", local_mcp + "?a=1", local_mcp.replace("/mcp", "/"), "http://127.0.0.1:1/mcp"):
+            with pytest.raises(safe_http.BlockedURL):
+                await http.get(url)
+    async with safe_http.client() as http:  # what web pages use
+        with pytest.raises(safe_http.BlockedURL):
+            await http.get(local_mcp)
+    with pytest.raises(safe_http.BlockedURL):  # what plugins use
+        await safe_http.get(local_mcp)
 
 
 def test_oauth_callback_without_session_fails_safely(client, server):

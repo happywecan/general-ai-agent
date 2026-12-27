@@ -210,7 +210,8 @@ async def _with_client(row, use, elicit=None):
         kw = {"elicitation_callback": elicit,
               "elicitation_capabilities": ElicitationCapability(form=FormElicitationCapability())}
     try:
-        async with safe_http.client(auth=_auth(row), headers=_headers(row), timeout=httpx2.Timeout(30, read=120)) as http:
+        async with safe_http.client(config.LOCAL_MCP_URLS, auth=_auth(row), headers=_headers(row),
+                                    timeout=httpx2.Timeout(30, read=120)) as http:
             async with Client(streamable_http_client(row["url"], http_client=http), **kw) as client:
                 return await use(client)
     except BaseExceptionGroup as group:  # the transport's task group may wrap the real error
@@ -262,9 +263,10 @@ async def create(uid, catalog, auth, access="read", name="", url="", token="", c
     else:
         name, url, allowed, access = name.strip()[:40], url.strip(), ["none", "token", "oauth_auto"], "write"
         try:
-            safe_http.check_url(url)
+            if url not in config.LOCAL_MCP_URLS:
+                safe_http.check_url(url)
         except safe_http.BlockedURL:
-            raise ConnectorError("網址必須是 https://，且使用 443 port") from None
+            raise ConnectorError("網址必須是 https://，且使用 443 port（本機服務需由管理者加入 LOCAL_MCP_URLS）") from None
         if not name:
             raise ConnectorError("請輸入名稱")
     if auth not in allowed:
