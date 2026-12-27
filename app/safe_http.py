@@ -1,5 +1,6 @@
 """Outbound HTTP for plugins and connectors, guarded against SSRF: https only, public IPs only,
-and the connection is pinned to the IP we checked (prevents DNS rebinding)."""
+and the connection is pinned to the IP we checked (prevents DNS rebinding).
+The one exception is exact URLs the administrator lists in LOCAL_MCP_URLS, and only for connectors."""
 import asyncio
 import ipaddress
 import socket
@@ -76,7 +77,13 @@ async def get(url: str) -> dict:
 class GuardedTransport(httpx2.AsyncHTTPTransport):
     """Checks every request, including redirects and OAuth discovery, whose URLs a remote server chooses."""
 
+    def __init__(self, trusted=frozenset()):
+        super().__init__()
+        self._trusted = trusted
+
     async def handle_async_request(self, request):
+        if str(request.url) in self._trusted:  # the whole URL must match: not another port, path or query
+            return await super().handle_async_request(request)
         host = check_url(str(request.url)).hostname
         pinned = httpx2.Request(request.method, request.url.copy_with(host=await resolve(host)),
                                 headers=request.headers, stream=request.stream,
@@ -84,9 +91,9 @@ class GuardedTransport(httpx2.AsyncHTTPTransport):
         return await super().handle_async_request(pinned)
 
 
-def client(**kw) -> httpx2.AsyncClient:
+def client(trusted=frozenset(), **kw) -> httpx2.AsyncClient:
     kw.setdefault("timeout", 20)
-    return httpx2.AsyncClient(transport=GuardedTransport(), trust_env=False, **kw)
+    return httpx2.AsyncClient(transport=GuardedTransport(trusted), trust_env=False, **kw)
 
 
 async def _fetch(url: str) -> dict:
